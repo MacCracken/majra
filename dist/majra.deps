@@ -8,9 +8,8 @@ sync
 atomic
 hashmap
 fnptr
-string
-alloc
 vec
 chrono
+string
 fmt
 thread

@@ -326,10 +326,12 @@ fn _pubsub_deliver(sub, payload) {
 # a single slow-but-well-behaved consumer. See CHANGELOG 2.5.3.
 #
 # Each subscriber list is snapshotted as a (data, len) pair under one short
-# lock, then walked unlocked. That is safe because vec_push grows by allocating
-# a NEW backing buffer through the bump allocator and never frees the old one
-# (lib/vec.cyr `vec_push_a`), and because pushes only append — so the snapshot
-# stays valid memory and its first `len` entries never change. A concurrent
+# lock, then walked unlocked. That is safe because vec_push grows on the bump
+# heap, which either extends the buffer where it stands (since cyrius 6.7.21)
+# or copies it to a new one and never frees the old, and because pushes only
+# append — so the snapshot stays valid memory and its first `len` entries never
+# change. Never build these vecs with `_majra_vec_new`: the freelist gives the
+# outgrown buffer to the next caller, under a walk still reading it. A concurrent
 # subscribe is simply not seen by an already-started publish, which is the same
 # ordering the old whole-publish lock gave. Snapshotting also keeps the string
 # hash out of the loop: a map_get per iteration cost ~40% on publish.
@@ -447,8 +449,12 @@ fn pubsub_publish(ps, topic, payload) {
 # ⚠ DELIVERY STOPS PROMPTLY, NOT INSTANTLY. A publish already walking its
 # snapshot may still deliver one more message to this channel. The channel
 # therefore remains VALID and owned by the caller — drain it, then close it
-# with chan_close if you own it. Do not free it out from under a concurrent
-# publish.
+# with chan_close if you own it.
+#
+# ⚠ `chan_free` (cyrius 6.7.22) really returns the channel's memory, so call it
+# only once no publish that began before the unsubscribe can still be running:
+# such a publish sends into freed memory. Join the publishers first, or keep
+# the closed channel. A channel that is still subscribed must never be freed.
 #
 # ⚠ UNSUBSCRIBE PREVENTS A WEDGE; IT DOES NOT BREAK ONE ALREADY IN PROGRESS. A
 # BLOCK publisher already parked on this subscriber's full ring waits inside

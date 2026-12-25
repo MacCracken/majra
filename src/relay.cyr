@@ -100,9 +100,10 @@ fn relay_new(node_id) {
 # to majra"; this is that debt. A `capacity <= 0` falls back to the default
 # rather than building a zero-depth channel nothing could ever be sent through.
 #
-# ⚠ So does a capacity above 2^24 (a 128 MB ring per subscriber). `chan_new`
-# allocates `cap * 8` unchecked, so a huge value wrapped to a tiny buffer while
-# the channel recorded the huge cap, and sends wrote past the allocation.
+# ⚠ So does a capacity above 2^24 (a 128 MB ring per subscriber). Before cyrius
+# 6.7.22 `chan_new` allocated `cap * 8` unchecked, so a huge value wrapped to a
+# tiny buffer while the channel recorded the huge cap, and sends wrote past the
+# allocation. It refuses such a cap now; the bound here stays as the sane limit.
 fn relay_with_capacity(node_id, capacity) {
     var r = fl_alloc(104);
     store64(r, node_id);
@@ -293,7 +294,11 @@ fn relay_subscribe(r) {
 # fan-out notice (`chan_try_send` returning -1), so a consumer that wanted to
 # stop had to leave a closed channel in the walk until the next message. The
 # channel itself stays the caller's: drain what is still queued — releasing
-# each message with `relay_msg_release` — and `chan_close` it when done.
+# each message with `relay_msg_release` — and `chan_close` it when done. The
+# fan-out runs under this same mutex, so once this returns the relay never
+# touches `ch` again and `chan_free` (cyrius 6.7.22) may release it, when no
+# thread of the caller's still uses it. Free a channel only after this call: a
+# closed one stays in the walk until the next fan-out drops it.
 fn relay_unsubscribe(r, ch) {
     if (r == 0 || ch == 0) { return 0; }
     var mtx = load64(r + 40);

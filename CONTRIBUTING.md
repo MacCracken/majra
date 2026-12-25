@@ -41,11 +41,9 @@ cyrius audit
 # Syscall / network policy — not part of `cyrius audit`
 cyrius deny src/main.cyr
 
-# Live integration tests. Requires Redis on :6379 and PostgreSQL on :5432
-# CONFIGURED FOR CLEARTEXT AUTH — majra's PG client implements only
-# AuthenticationCleartextPassword and fails closed on SCRAM, so a stock
-# postgres:16 (scram-sha-256 by default) will refuse it. See
-# docs/guides/testing.md for the docker + pg_hba recipe.
+# Live integration tests. Requires Redis on :6379 and PostgreSQL on :5432 with
+# scram-sha-256 logins and ssl on, as CI's live job configures it. See
+# docs/guides/testing.md for the docker recipe.
 cyrius build --no-deps tests/test_live.tcyr build/test_live && ./build/test_live
 ```
 

@@ -863,8 +863,8 @@ fn test_relay_capacity_is_applied() {
     assert_eq(relay_capacity(zero), 256,
       "and a non-positive capacity falls back rather than building a dead channel");
     # 2.8.1: a capacity whose `cap * 8` wraps (or is absurd) falls back too.
-    # chan_new allocates `cap * 8` unchecked, so 2^61 + 2 built a 16-byte ring
-    # that recorded a 2^61 capacity and sends wrote past it.
+    # Before cyrius 6.7.22 chan_new allocated `cap * 8` unchecked, so 2^61 + 2
+    # built a 16-byte ring that recorded a 2^61 capacity and sends wrote past it.
     assert_eq(relay_capacity(relay_with_capacity("x", 0x2000000000000002)), 256,
       "a capacity that wraps cap*8 falls back to the default");
     assert_eq(relay_capacity(relay_with_capacity("y", 16777217)), 256,
@@ -1993,20 +1993,6 @@ fn _t8_empty_slots(m) {
     return n;
 }
 
-# Tombstone EMPTY slots by hand, uncounted, until fewer than cap/4 remain; at
-# least one stays, so a miss still ends at an empty slot. Returns the empties.
-fn _t8_starve(m) {
-    var e = map_entries(m);
-    var cap = map_cap(m);
-    var left = _t8_empty_slots(m);
-    var i = 0;
-    while (i < cap && left * 4 >= cap) {
-        if (load64(e + i * 24 + 16) == 0) { store64(e + i * 24 + 16, 2); left = left - 1; }
-        i = i + 1;
-    }
-    return left;
-}
-
 # --- F105: counter_inc / counter_add are atomic ---------------------------
 
 var _t8_ctr = 0;
@@ -2187,12 +2173,11 @@ fn test_sliding_window_evict_spares_active() {
 
 # --- F005: sweeps reclaim tombstones ----------------------------------------
 
-# Before cyrius 6.6.20 lib/hashmap.cyr never rehashed tombstones out and grew
-# on live count only, so key churn drove the empties to zero and every miss
-# probed all `cap` slots under the limiter lock. The sweeps rebuild below cap/4
-# empties. 6.6.20's map_set counts tombstones and rebuilds first, so churn no
-# longer starves the map by itself; the sweep's rebuild stays for consumers on
-# an older stdlib, and the second half below builds the starved table by hand.
+# Every sweep deletes keys, and a delete leaves a tombstone. A map whose empties
+# run out probes all `cap` slots on every miss, under the limiter's lock.
+# lib/hashmap.cyr counts the tombstones and rebuilds the table on a new-key
+# insert, so the sweeps leave that to it. These rows hold it to the promise,
+# with an empty table and with live keys in it while the rebuilds run.
 fn test_ratelimit_churn_reclaims_tombstones() {
     # 1M tokens/s, burst 1: refilled to full within 1 µs, so every sweep after
     # a 1 ms sleep evicts every key.
@@ -2210,61 +2195,153 @@ fn test_ratelimit_churn_reclaims_tombstones() {
     }
     assert_eq(clean, 1, "churn: every sweep leaves >= cap/4 empty slots");
 
-    # Rebuild with LIVE keys: 9 live keys in a map with < cap/4 empties, then a
-    # sweep with an idle threshold nothing meets. The sweep must rebuild and
-    # lose nothing. Churn reached that state before 6.6.20; now the tombstones
-    # are written by hand (uncounted — the shape relay.cyr's drops leave).
+    # The same with 9 LIVE keys, each checked again every round while 8 new ones
+    # come and are trimmed away. The rebuilds move the live entries; none may be
+    # lost, and none may lose its counters.
     var j2 = 0;
     while (j2 < 8) { ratelimit_check(rl, _t8_intkey(500000 + j2)); j2 = j2 + 1; }
     ratelimit_check(rl, "live1");
     ratelimit_check(rl, "live1");
-    _t8_starve(buckets);
-    assert(_t8_empty_slots(buckets) * 4 < map_cap(buckets),
-      "churn precondition: tombstones ate the empties with 9 live keys");
-    var live = ratelimit_key_count(rl);
-    assert_eq(live, 9, "churn: 9 live keys before the rebuild sweep");
+    assert_eq(ratelimit_key_count(rl), 9, "churn: 9 live keys before the rebuilds");
+    var rb0 = _map_rebuilds;
+    var kept = 1;
+    var trimmed = 0;
+    clean = 1;
+    round = 0;
+    while (round < 100) {
+        var j = 0;
+        while (j < 8) { ratelimit_check(rl, _t8_intkey(600000 + round * 100 + j)); j = j + 1; }
+        j = 0;
+        while (j < 8) { ratelimit_check(rl, _t8_intkey(500000 + j)); j = j + 1; }
+        ratelimit_check(rl, "live1");
+        trimmed = trimmed + ratelimit_evict_to(rl, 9);
+        if (ratelimit_key_count(rl) != 9) { kept = 0; }
+        if (_t8_empty_slots(buckets) * 4 < map_cap(buckets)) { clean = 0; }
+        round = round + 1;
+    }
+    assert(_map_rebuilds > rb0, "churn precondition: the table was rebuilt under the 9 live keys");
+    assert_eq(trimmed, 800, "churn: every one of the 800 passing keys was trimmed");
+    assert_eq(kept, 1, "churn: 9 keys stay after every trim");
+    assert_eq(clean, 1, "churn: every trim leaves >= cap/4 empty slots");
     assert_eq(ratelimit_evict_stale(rl, 3600000000000), 0, "churn: nothing is an hour idle");
-    assert_eq(ratelimit_key_count(rl), 9, "churn: live keys kept across the rebuild");
-    assert(_t8_empty_slots(buckets) * 4 >= map_cap(buckets), "churn: the sweep rebuilt the map");
     var s = ratelimit_stats_for_key(rl, "live1");
-    assert(s != 0, "churn: live1 still resolves after the rebuild");
-    assert_eq(ratelimit_key_allowed(s) + ratelimit_key_rejected(s), 2, "churn: its per-key counters survived");
+    assert(s != 0, "churn: live1 still resolves after the rebuilds");
+    assert_eq(ratelimit_key_allowed(s) + ratelimit_key_rejected(s), 102, "churn: its per-key counters survived");
     ratelimit_stats_free(s);
     var found = 0;
     var j3 = 0;
     while (j3 < 8) {
         var sk = ratelimit_stats_for_key(rl, _t8_intkey(500000 + j3));
-        if (sk != 0) { found = found + 1; ratelimit_stats_free(sk); }
+        if (sk != 0) {
+            if (ratelimit_key_allowed(sk) + ratelimit_key_rejected(sk) == 101) { found = found + 1; }
+            ratelimit_stats_free(sk);
+        }
         j3 = j3 + 1;
     }
-    assert_eq(found, 8, "churn: all 8 generation keys still resolve after the rebuild");
+    assert_eq(found, 8, "churn: all 8 generation keys still resolve, counters intact");
 
-    # Heartbeat twin: register/deregister churn with a sweep every 10 cycles.
+    # Heartbeat twin: one node stays registered through register/deregister
+    # churn, with a sweep every 10 cycles.
     var cht = chb_tracker_new(heartbeat_config_new(30000000000, 90000000000, 0));
     var nodes = load64(cht + 8);
+    chb_register(cht, "keep", 7);
+    rb0 = _map_rebuilds;
+    clean = 1;
     var r = 0;
     while (r < 400) {
         var id = _t8_intkey(700000 + r);
         chb_register(cht, id, 0);
         chb_deregister(cht, id);
-        if (r % 10 == 0) { chb_update_statuses(cht); }
+        if (r % 10 == 0) {
+            chb_update_statuses(cht);
+            if (_t8_empty_slots(nodes) * 4 < map_cap(nodes)) { clean = 0; }
+        }
         r = r + 1;
     }
-    chb_register(cht, "keep", 7);
-    # Since 6.6.20 the churn above leaves the map clean by itself; starve it by
-    # hand so the sweep's own rebuild is what the next assert sees.
-    _t8_starve(nodes);
-    assert(_t8_empty_slots(nodes) * 4 < map_cap(nodes), "heartbeat churn precondition: tombstones ate the empties");
-    chb_update_statuses(cht);
-    assert(_t8_empty_slots(nodes) * 4 >= map_cap(nodes), "heartbeat churn: the sweep reclaims tombstones");
+    assert(_map_rebuilds > rb0, "heartbeat churn precondition: the table was rebuilt under the live node");
+    assert_eq(clean, 1, "heartbeat churn: every sweep finds >= cap/4 empty slots");
     assert_eq(chb_len(cht), 1, "heartbeat churn: one live node");
     var cp = chb_get(cht, "keep");
-    assert(cp != 0, "heartbeat churn: the live node survives the rebuild");
+    assert(cp != 0, "heartbeat churn: the live node survives the rebuilds");
     if (cp != 0) {
         assert_eq(load64(cp + 16), 7, "heartbeat churn: with its metadata");
         chb_node_free(cp);
     }
     println("  ratelimit_churn_reclaims_tombstones: ok");
+}
+
+# --- Freelist vecs and maps free an outgrown buffer once ---------------------
+
+# Blocks waiting on the free lists of every size class a vec of 200 or a map of
+# 200 passes through; -2 as soon as one list loops, which is what a block freed
+# twice does to it.
+fn _t13_free_blocks() {
+    var total = 0;
+    var size = 16;
+    while (size <= 4096) {
+        var n = fl_class_free_count(size);
+        if (n == 0 - 2) { return n; }
+        if (n > 0) { total = total + n; }
+        size = size * 2;
+    }
+    return total;
+}
+
+# Since cyrius 6.7.21 vec_push_a and map_set_a hand the buffer a grow leaves
+# back to the allocator. Through 2.13.0 majra freed that buffer as well, so two
+# later fl_alloc calls got one block: the dag, barrier, heartbeat, Redis and
+# PostgreSQL paths all build on these helpers.
+fn test_freelist_containers_free_once() {
+    var round = 0;
+    var arena = 0;
+    var pos = 0;
+    var waiting = 0;
+    while (round < 3) {
+        # The first round carves the blocks; the two after it must reuse them.
+        if (round == 1) {
+            arena = _fl_arena;
+            pos = _fl_arena_pos;
+            waiting = _t13_free_blocks();
+        }
+        var v = _majra_vec_new();
+        var i = 0;
+        while (i < 200) { _majra_vec_push(v, i * 3); i = i + 1; }
+        var good = 0;
+        i = 0;
+        while (i < 200) { if (vec_get(v, i) == i * 3) { good = good + 1; } i = i + 1; }
+        assert_eq(good, 200, "a freelist vec keeps its elements across every grow");
+        assert(_t13_free_blocks() >= 0, "and no buffer it outgrew is on a free list twice");
+        _majra_vec_free(v);
+
+        var m = _majra_map_new();
+        i = 0;
+        while (i < 200) { _majra_map_set(m, _t8_intkey(i), i + 1); i = i + 1; }
+        good = 0;
+        i = 0;
+        while (i < 200) { if (map_get(m, _t8_intkey(i)) == i + 1) { good = good + 1; } i = i + 1; }
+        assert_eq(good, 200, "a freelist map keeps its entries across every grow");
+        assert(_t13_free_blocks() >= 0, "and no slot array it outgrew is on a free list twice");
+        _majra_map_free(m);
+        round = round + 1;
+    }
+    assert_eq(_t13_free_blocks(), waiting, "every block comes back: the free lists end each round as they began");
+    assert(_fl_arena == arena && _fl_arena_pos == pos, "and later rounds carve no new freelist memory");
+    assert_eq(_majra_vec_push(0, 1), 0 - 1, "a push to a null vec is still refused");
+    assert_eq(_majra_vec_free(0), 0, "and freeing one is a no-op");
+
+    # What a double free did to a caller: two live blocks at one address.
+    var size = 16;
+    var doubled = 0;
+    while (size <= 4096) {
+        var b1 = fl_alloc(size);
+        var b2 = fl_alloc(size);
+        if (b1 == b2) { doubled = doubled + 1; }
+        fl_free(b1);
+        fl_free(b2);
+        size = size * 2;
+    }
+    assert_eq(doubled, 0, "no two fl_alloc calls return one block");
+    println("  freelist_containers_free_once: ok");
 }
 
 # --- F006: fleet_stats and list_by_status leak nothing ----------------------
@@ -3530,6 +3607,18 @@ fn _t8_cx_case(mode) {
     vec_push(p, "y");
     cbarrier_create(_t8_cx_cbs, "wf", p);
     var th = thread_create(&_t8_cx_worker, 0);
+    # Wait for the waiter to ARRIVE, then give it a moment to park. A fixed
+    # sleep alone let a loaded machine displace the barrier before the thread had
+    # run; it then joined the replacement and waited there for good.
+    var state = map_get(load64(_t8_cx_cbs), "wf");
+    var arrived = 0;
+    var aw = 0;
+    while (aw < 3000 && arrived == 0) {
+        mutex_lock(load64(_t8_cx_cbs + 8));
+        arrived = vec_len(load64(state + 8));
+        mutex_unlock(load64(_t8_cx_cbs + 8));
+        if (arrived == 0) { _majra_sleep_ns(10000000); aw = aw + 1; }
+    }
     _majra_sleep_ns(50000000);
     assert_eq(_t8_cx_done, 0, "displaced waiter: parked before the barrier goes away");
     if (mode == 0) { cbarrier_complete(_t8_cx_cbs, "wf"); }
@@ -3929,9 +4018,13 @@ fn _t12_has(rl, key) {
     return 1;
 }
 
-# The issue's repro: 20,000 one-request keys at 1 req/s, burst 200.
+# The issue's repro: 20,000 one-request keys at burst 200, with every bucket
+# still spent when the sweep runs. The rate is 1 token per 1000 s, not the
+# issue's 1 per second: inserting 20,000 keys took over a second on a loaded
+# machine, the first of them had refilled by then, and the sweep evicted them —
+# correctly, and against what this test asserts.
 fn test_ratelimit_evict_to_holds_cap() {
-    var rl = ratelimit_new(1000, 200);
+    var rl = ratelimit_new(1, 200);
     var i = 0;
     while (i < 20000) { ratelimit_check(rl, _t8_intkey(i)); i = i + 1; }
     assert_eq(ratelimit_key_count(rl), 20000, "spray: 20,000 keys tracked");
@@ -4335,6 +4428,7 @@ fn main() {
     test_sliding_window_huge_window_holds();
     test_sliding_window_evict_spares_active();
     test_ratelimit_churn_reclaims_tombstones();
+    test_freelist_containers_free_once();
     test_ratelimit_evict_to_holds_cap();
     test_ratelimit_evict_to_keeps_hot_key();
     test_ratelimit_evict_lru_ties();

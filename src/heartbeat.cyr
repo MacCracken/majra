@@ -244,13 +244,10 @@ fn hb_update_statuses(ht) {
     # and relay and did not apply here.
     var entries = map_entries(nodes);
     var cap = map_cap(nodes);
-    var empties = 0;
     var i = 0;
     while (i < cap) {
         var ep = entries + i * 24;
-        var st = load64(ep + 16);
-        if (st == 0) { empties = empties + 1; }
-        if (st == 1) {
+        if (load64(ep + 16) == 1) {
             var ns = load64(ep + 8);
             var id = load64(ns + 40);
             var elapsed = now - load64(ns + 8);
@@ -304,8 +301,6 @@ fn hb_update_statuses(ht) {
         }
         if (to_evict != 0) { fl_free(to_evict); }
     }
-    # Deletes only write tombstones, so `empties` is still exact here.
-    _majra_map_compact(nodes, empties);
 
     return transitions;
 }
@@ -473,13 +468,10 @@ fn chb_update_statuses(cht) {
     # Slot-array walk — see the note on the non-concurrent sweep above.
     var entries = map_entries(nodes);
     var cap = map_cap(nodes);
-    var empties = 0;
     var i = 0;
     while (i < cap) {
         var ep = entries + i * 24;
-        var st = load64(ep + 16);
-        if (st == 0) { empties = empties + 1; }
-        if (st == 1) {
+        if (load64(ep + 16) == 1) {
             var ns = load64(ep + 8);
             var id = load64(ns + 40);
             var elapsed = now - load64(ns + 8);
@@ -532,7 +524,6 @@ fn chb_update_statuses(cht) {
         }
         if (to_evict != 0) { fl_free(to_evict); }
     }
-    _majra_map_compact(nodes, empties);
 
     mutex_unlock(mtx);
     return transitions;

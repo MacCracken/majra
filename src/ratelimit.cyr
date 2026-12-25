@@ -240,14 +240,10 @@ fn ratelimit_evict_stale(rl, max_idle_ns) {
     var entries = map_entries(buckets);
     var cap = map_cap(buckets);
     var evicted = 0;
-    var empties = 0;
     var i = 0;
     while (i < cap) {
         var ep = entries + i * 24;
-        var st = load64(ep + 16);
-        if (st == 0) {
-            empties = empties + 1;
-        } elif (st == 1) {
+        if (load64(ep + 16) == 1) {
             var bucket_ptr = load64(ep + 8);
             if (now - load64(bucket_ptr + 8) >= max_idle_ns) {
                 if (_ratelimit_projected(rl, bucket_ptr, now) >= burst_x1000) {
@@ -266,8 +262,6 @@ fn ratelimit_evict_stale(rl, max_idle_ns) {
         }
         i = i + 1;
     }
-    # Deletes only write tombstones, so `empties` is still exact here.
-    _majra_map_compact(buckets, empties);
     counter_add(load64(rl + 48), evicted);
 
     mutex_unlock(mtx);
@@ -323,10 +317,10 @@ fn _ratelimit_select(arr, n, k, seed) {
 # mutex. Returns the number evicted.
 #
 # One walk of the slot array copies every live entry's last-seen clock and slot
-# index into a scratch block and counts the empties; a select over the clocks
-# finds the cutoff, the excess-th oldest. The eviction pass then visits only the
-# recorded slots, not the whole array (which the stdlib grows to several times
-# the live count under churn): everything seen before the cutoff goes, then just
+# index into a scratch block; a select over the clocks finds the cutoff, the
+# excess-th oldest. The eviction pass then visits only the recorded slots, not
+# the whole array (which the stdlib grows to several times the live count under
+# churn): everything seen before the cutoff goes, then just
 # enough entries seen AT it to reach the excess, so ties never over-evict.
 # Slots stay valid across the pass because map_delete only writes a tombstone at
 # the slot it finds. The scratch block is one fl_alloc of 16 bytes per key,
@@ -344,13 +338,9 @@ fn _ratelimit_evict_lru(m, max_keys, seen_off, seed) {
     var entries = map_entries(m);
     var cap = map_cap(m);
     var got = 0;
-    var empties = 0;
     var i = 0;
     while (i < cap) {
-        var st = load64(entries + i * 24 + 16);
-        if (st == 0) {
-            empties = empties + 1;
-        } elif (st == 1 && got < n) {
+        if (load64(entries + i * 24 + 16) == 1 && got < n) {
             store64(buf + got * 8, load64(load64(entries + i * 24 + 8) + seen_off));
             store64(slots + got * 8, i);
             got = got + 1;
@@ -393,8 +383,6 @@ fn _ratelimit_evict_lru(m, max_keys, seen_off, seed) {
         j = j + 1;
     }
     fl_free(buf);
-    # Deletes only write tombstones, so `empties` is still exact.
-    _majra_map_compact(m, empties);
     return evicted;
 }
 
@@ -404,14 +392,10 @@ fn _ratelimit_evict_slot_order(m, excess) {
     var entries = map_entries(m);
     var cap = map_cap(m);
     var evicted = 0;
-    var empties = 0;
     var i = 0;
     while (i < cap) {
         var ep = entries + i * 24;
-        var st = load64(ep + 16);
-        if (st == 0) {
-            empties = empties + 1;
-        } elif (st == 1 && evicted < excess) {
+        if (load64(ep + 16) == 1 && evicted < excess) {
             var v = load64(ep + 8);
             var k = load64(ep);
             map_delete(m, k);
@@ -421,7 +405,6 @@ fn _ratelimit_evict_slot_order(m, excess) {
         }
         i = i + 1;
     }
-    _majra_map_compact(m, empties);
     return evicted;
 }
 
@@ -588,14 +571,10 @@ fn sliding_window_evict_stale(sw, max_idle_ns) {
     var entries = map_entries(windows);
     var cap = map_cap(windows);
     var evicted = 0;
-    var empties = 0;
     var i = 0;
     while (i < cap) {
         var ep = entries + i * 24;
-        var st = load64(ep + 16);
-        if (st == 0) {
-            empties = empties + 1;
-        } elif (st == 1) {
+        if (load64(ep + 16) == 1) {
             var wc_ptr = load64(ep + 8);
             if (now - load64(wc_ptr + 16) >= threshold) {
                 var k = load64(ep);
@@ -609,7 +588,6 @@ fn sliding_window_evict_stale(sw, max_idle_ns) {
         }
         i = i + 1;
     }
-    _majra_map_compact(windows, empties);
 
     mutex_unlock(mtx);
     return evicted;

@@ -101,8 +101,8 @@ fleet_rebalance(fleet);
 ```cyrius
 include "src/postgres_backend.cyr"
 
-# ⚠ LOOPBACK ONLY — plaintext protocol, cleartext-password auth, no TLS.
-# See src/postgres_backend.cyr's header before using this off-host.
+# ⚠ LOOPBACK ONLY: pg_connect is the plaintext form. For a server on another
+# host use pg_connect_tls (2.13.0). See src/postgres_backend.cyr's header.
 var pg = pg_connect("127.0.0.1", 5432, "postgres", "ifran", "password");
 pg_init_workflow_tables(pg);
 pg_save_workflow_def(pg, "training-pipeline", "GPU training", "[]");

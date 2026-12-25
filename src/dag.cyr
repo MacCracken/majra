@@ -401,10 +401,10 @@ fn _dag_job_aborts(job) {
 # Batch worker: run the job, then count it done and wake the coordinator.
 #
 # ⚠ Workers are spawned DETACHED and the coordinator waits on this counter
-# instead of thread_join. thread_create bump-allocates a 24 B handle and a
-# 4096 B TLS block that thread_join never returns — about 4.1 KB of heap lost
-# for good per parallel step. thread_create_detached allocates no handle and
-# carves its TLS from the stack mapping it unmaps on exit. Nothing here touches
+# instead of thread_join. Until cyrius 6.7.19 thread_create bump-allocated a
+# 24 B handle and a 4096 B TLS block that thread_join never returned — about
+# 4.1 KB of heap lost for good per parallel step. thread_create_detached has no
+# handle to join and unmaps its own stack on exit. Nothing here touches
 # the job after the decrement: the coordinator may free it from then on.
 fn _dag_batch_worker(job) {
     _dag_worker(job);

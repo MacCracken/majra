@@ -5,6 +5,102 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.13.1] - 2026-12-24
+
+The toolchain moves from cyrius 6.7.18 to **6.7.24**, and with it goes a **double free** that the
+move alone would have made. No function is added or removed. **1,677 assertions** (core 205 ·
+expanded 754 · backends 605 · patra-queue 113), plus 47 live.
+
+⚠ **Every bundle now needs cyrius 6.7.21 or newer, and majra 2.9.0 through 2.13.0 must not be
+built on one.** Move the pin and the majra tag together.
+
+### Fixed
+
+- **[high] On cyrius 6.7.21 or newer, majra freed the buffers of its growing lists and maps
+  twice.** Two later allocations then got the same block.
+  - **Why.** The stdlib's vec and map used to abandon the buffer a grow left behind, so
+    `_majra_vec_push` (2.9.0) and `_majra_map_set` (2.10.1) freed it. Since 6.7.21 the stdlib
+    frees it itself.
+  - **Where it was reached.** A heartbeat sweep or listing, a barrier set, a workflow, a Redis
+    array reply and a PostgreSQL result, once a list passes 16 entries or a map 12.
+  - **How it showed.** The 2.13.0 source passes on 6.7.20. On 6.7.21 and 6.7.24, one listing of 40
+    nodes leaves two size classes that each hand out one block twice, and the expanded suite dies
+    with SIGSEGV.
+  - **The fix.** Both frees are gone. majra's own freelist `Allocator` is gone too: the helpers use
+    the stdlib's `fl_allocator()`, which 6.7.21 added. A bundle built on an older cyrius therefore
+    stops at `undefined function 'fl_allocator'` instead of leaking those buffers in silence.
+- **A failed disk read during an enqueue could destroy the queue file.** patra logged the page it
+  could not read as zeros, and the rollback wrote them over the live page. When the page was the
+  header, every job was lost. majra filed it on 2026-10-31. patra 1.17.0 refuses the write
+  instead, and the 6.7.24 stdlib carries it (1.17.3). `patra_queue_enqueue` returns 0 and the
+  file keeps its content.
+
+### Changed
+
+- **A new `patra_queue` file is created `0600`** (it was `0644`), and so is its WAL, from patra
+  1.17.0. An existing file keeps its mode. A queue file shared with another user needs its mode
+  widened by the program that makes it.
+- **The rate limiter and heartbeat sweeps no longer rebuild their maps.** `lib/hashmap.cyr` does
+  that itself since cyrius 6.6.20, so the calls in `ratelimit_evict_stale`,
+  `ratelimit_evict_to`, both `sliding_window` twins and both heartbeat status sweeps never fired.
+  They stayed for consumers on an older stdlib, which is now below the floor. Relay's dedup
+  table keeps the rebuild: it tombstones slots in a way the stdlib does not count.
+- **`patra_queue_new` leaves 8 bytes on the bump heap per open**, down from 48 for the test's path:
+  patra now frees its WAL path on close. The mutex cell is what remains.
+- **The admin endpoint takes the path from the request line only**, from sandhi 1.14.10. A request
+  such as `GET` followed by a header line holding ` /health ` was served as `/health`; it is now 404.
+- **A closed channel can be released.** cyrius 6.7.22 added `chan_free`. The comments on
+  `relay_unsubscribe` and `pubsub_unsubscribe` now say when that is safe, and when it is not.
+- **Every fold moves with the pin**: sigil 3.14.9, patra 1.17.3, sandhi 1.14.10, sakshi 2.7.1,
+  bayan 1.11.7. The snapshot grows from 113 to 124 files; 92 of the 113 changed. `alloc` leaves the
+  core and signed sidecars, because `lib/freelist.cyr` includes it.
+- **Docs.** The roadmap drops three items: the map rebuild above, patra's zeroed page, and
+  `chan_new`'s unchecked `cap * 8`, which 6.7.22 bounds. `cyrius-quirks.md` gains #14.
+- **Docs: the PostgreSQL client has had SCRAM and TLS since 2.13.0, and five files still denied it.**
+  `SECURITY.md`, `CONTRIBUTING.md`, the architecture overview and the ifran and secureyeoman guides
+  said cleartext authentication only; all but `CONTRIBUTING.md` also said there is no TLS. They now
+  describe `pg_connect_tls`, and keep the warning that `pg_connect` is plaintext and belongs on a
+  trusted path.
+- **Docs: `dependency-watch.md` and `state.md` name all nine sigil functions majra calls.** They said
+  six: `hkdf` (2.9.0), `hmac_sha256` and `sha256` (2.13.0) were missing. sigil's list of leaves is the
+  one in 3.14.9, where bayan is gone and sakshi is new. `SECURITY.md` lists the fifth audit.
+
+### Tests
+
+- **`tests/test_core.tcyr`: 736 → 754.**
+  - Freelist vecs and maps are grown to 200 entries: contents intact, no block on a free
+    list twice, no two allocations at one address, every block back at the end. With the 2.13.0
+    helpers 7 of its 17 checks fail; with either free alone restored, 6 or 7 do.
+  - The key-churn test held the sweeps' own rebuild, reached by writing tombstones by hand. It now
+    holds what matters to a caller: 800 passing keys through a table with 9 live ones, which keeps
+    every live key and its counters and never lets the empty slots fall below a quarter.
+- **`tests/test_patra_queue.tcyr`: 101 → 113.** Each page read of an enqueue is made to fail in
+  turn, alone and with a page write failing after it. Every such enqueue returns 0 and leaves the
+  committed bytes as they were; the next one commits, and the file opens again with every job. With
+  patra 1.16's behaviour put back, 5 checks fail and the file is refused as "invalid magic".
+
+- **Two tests no longer depend on the machine keeping up.** The 20,000-key spray test ran a limiter
+  that refills one token a second and assumed the keys went in within that second. On a loaded
+  machine they did not, the sweep evicted the refilled buckets as it should, and the test failed
+  (once in some 190 runs under qemu). It now refills one token per 1,000 seconds. The displaced
+  barrier waiter test polls until its thread has arrived, where it slept 50 ms and hoped.
+
+### Verified
+
+- **CI's steps, natively and under `qemu-aarch64`**: every suite reports 0 failed, with the
+  counts above (751 for the expanded suite under qemu, where three x86-only checks do not run).
+  The expanded suite ran 100 times each way with no failure. The soaks and the benchmark binary
+  pass both ways too.
+- **The live suite** against `redis:7-alpine` and `postgres:16-alpine`, configured by CI's own
+  step: 47 / 47.
+- **Poison mode.** The four suites, the live suite and the fuzz harnesses also pass when built with
+  the stdlib's poisoning allocator, which reports overruns and uses after a free.
+- **Clean room.** A program that includes only the core or the backends bundle builds with nothing
+  undefined on 6.7.21 through 6.7.24, for x86_64, aarch64 and agnos, and runs.
+- **Benchmarks**, interleaved A/B against 2.13.0 on 6.7.18, minimum of 15 runs each, on a loaded
+  machine: no target is slower. `barrier_cycle` 4.89 → 2.50 µs, `ratelimit_evict_to`
+  593 → 317 µs, `pubsub_1sub_publish` 615 → 407 ns.
+
 ## [2.13.0] - 2026-10-31
 
 The PostgreSQL client speaks **SCRAM-SHA-256** and **TLS**. This was the largest capability gap

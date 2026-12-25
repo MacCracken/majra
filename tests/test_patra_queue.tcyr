@@ -365,8 +365,8 @@ fn test_patra_queue_corrupt_text_ref() {
 
 # 2.12.4: patra_queue_new built its CREATE TABLE text with str_builder on the
 # bump heap, which never frees: 448 bytes left behind per open + close. What
-# remains is not majra's to free: patra keeps the WAL path (path + 5 bytes,
-# filed upstream by sit) and mutex_new has no release (8 bytes) — 40 here.
+# remains is not majra's to free: mutex_new has no release (8 bytes). patra
+# kept the WAL path too, 40 bytes here, until patra 1.17.0.
 fn test_patra_queue_open_close_bump() {
     patra_init();
     var p = "/tmp/majra_patra_open_bump.patra";
@@ -382,9 +382,94 @@ fn test_patra_queue_open_close_bump() {
         i = i + 1;
     }
     var per_open = (alloc_used() - u0) / 100;
-    assert(per_open <= 64, "open bump: at most patra's WAL path and the mutex cell per open");
+    assert(per_open <= 8, "open bump: at most the mutex cell per open");
     _pq_unlink(p);
     println("  patra_queue_open_close_bump: ok");
+}
+
+# 2.13.1: a transaction logs each page before it changes it. Through patra 1.16
+# a failed read of that page was logged as zeros, so the rollback of an enqueue
+# wrote zeros over the live page, and over the header it lost the whole file
+# (patra 1.17.0 refuses the write instead). Fail each page read of an enqueue in
+# turn, the reads that log a page and the ordinary ones, alone and with one of
+# its page writes failing after it: the enqueue reports 0 and every byte of the
+# committed file is as it was. (A page the
+# enqueue had added may stay past the end: the restored header does not count
+# it, and the next enqueue takes it.) The `_pt_*` names are patra's own fault
+# seams.
+fn test_patra_queue_read_fault_rolls_back() {
+    patra_init();
+    var p = "/tmp/majra_patra_read_fault.patra";
+    _pq_unlink(p);
+    var q = patra_queue_new(p);
+    assert(q != 0, "read fault: queue opened");
+    var i = 0;
+    while (i < 40) { patra_queue_enqueue(q, PRIORITY_NORMAL, "kept"); i = i + 1; }
+    assert_eq(patra_queue_queued_count(q), 40, "read fault: 40 jobs committed first");
+
+    var cap = 1048576;
+    var before = fl_alloc(cap);
+    var after = fl_alloc(cap);
+    var n = file_read_all(p, before, cap);
+    assert(n > 0 && n < cap, "read fault: the committed file read whole");
+
+    var fd = _db_fd(load64(q));
+    var faults = 0;      # enqueues that met a failed read
+    var refused = 0;     # of those, the ones that returned 0
+    var changed = 0;     # and the ones that left a committed byte different
+    var landed = 0;      # the id of the first enqueue no read fault reached
+    var k = 0;
+    while (landed == 0 && k < 64) {
+        var w = 0;       # 0: the read alone; else page write number w fails too
+        while (w < 4 && landed == 0) {
+            _pt_read_fail_fd = fd;
+            _pt_read_fail_skip = k;
+            _pt_read_fail_once = 1;
+            _pt_read_fail_hits = 0;
+            _pt_read_fail_pages = 1;
+            _pt_read_fail_on = 1;
+            if (w > 0) {
+                _pt_write_fail_fd = fd;
+                _pt_write_fail_skip = w - 1;
+                _pt_write_fail_once = 1;
+                _pt_write_fail_on = 1;
+            }
+            var id = patra_queue_enqueue(q, PRIORITY_NORMAL, "faulted");
+            _pt_read_fail_on = 0;
+            _pt_read_fail_pages = 0;
+            _pt_write_fail_on = 0;
+            if (_pt_read_fail_hits > 0) {
+                faults = faults + 1;
+                if (id == 0) { refused = refused + 1; }
+                if (file_read_all(p, after, cap) < n) { changed = changed + 1; }
+                elif (memeq(before, after, n) == 0) { changed = changed + 1; }
+            } elif (w == 0) {
+                landed = id;
+            }
+            w = w + 1;
+        }
+        k = k + 1;
+    }
+    assert(faults >= 2, "read fault: the header's read and a page's read both failed at least once");
+    assert_eq(refused, faults, "read fault: every enqueue that met one returned 0");
+    assert_eq(changed, 0, "read fault: and left every committed byte as it was");
+    assert_eq(landed, 41, "read fault: the next enqueue on the same handle commits");
+    patra_queue_close(q);
+
+    q = patra_queue_new(p);
+    assert(q != 0, "read fault: the file opens again");
+    assert_eq(patra_queue_queued_count(q), 41, "read fault: with every committed job");
+    var job = patra_queue_dequeue(q);
+    assert(job != 0, "read fault: and delivers");
+    if (job != 0) {
+        assert_eq(patra_job_id(job), 1, "read fault: the first job first");
+        assert_eq(streq(patra_job_payload(job), "kept"), 1, "read fault: payload intact");
+    }
+    patra_queue_close(q);
+    fl_free(before);
+    fl_free(after);
+    _pq_unlink(p);
+    println("  patra_queue_read_fault_rolls_back: ok");
 }
 
 # 2.12.4: ONE handle shared by three threads. Through 2.12.3 complete / fail and
@@ -567,6 +652,7 @@ fn main() {
     test_patra_queue_legacy_str_payload();
     test_patra_queue_corrupt_text_ref();
     test_patra_queue_open_close_bump();
+    test_patra_queue_read_fault_rolls_back();
     test_patra_queue_shared_handle();
     # Must stay last — see its comment.
     test_patra_queue_open_during_concurrent_use();

@@ -6,7 +6,7 @@ is a `.cyr` file included via `include` directives in dependency order.
 ## Module Map
 
 ```
-majra (v2.12.0, ~10,350 lines across 22 modules; state.md's `src/` total of 11,227 lines / 23 files also counts the 874-line src/main.cyr self-test entry)
+majra (v2.13.1, ~10,875 lines across 22 modules; state.md's `src/` total of 11,749 lines / 23 files also counts the 874-line src/main.cyr self-test entry)
 │
 │ ── Core (always included) ────────────────────
 ├── error           Error codes (enum) + result helpers
@@ -46,8 +46,9 @@ majra (v2.12.0, ~10,350 lines across 22 modules; state.md's `src/` total of 11,2
 │
 │ ── Backends ([lib.backends] profile only) ────
 ├── redis_backend    RESP2 protocol (SET/GET, ZADD, PUBLISH, HSET, EVAL)
-├── postgres_backend PostgreSQL v3 wire protocol (startup, auth, query, CRUD)
-│                   ⚠ plaintext transport, cleartext auth only
+├── postgres_backend PostgreSQL v3 wire protocol (startup, SCRAM, TLS, query, CRUD)
+│                   pg_connect_tls verifies the certificate (2.13.0);
+│                   ⚠ pg_connect is plaintext, trusted paths only
 └── patra_queue      Durable priority queue backed by patra (survives restart)
 ```
 

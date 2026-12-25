@@ -5,9 +5,8 @@
 test counts, bundle sizes — lives in [`state.md`](state.md). When an item here
 ships, **delete it**; do not convert it into a changelog entry.
 
-Every item below was re-checked against the 2.13.0 tree on 2026-10-31: still
-open in the code, and — where it depends on upstream — still open at the latest
-**tagged** cyrius (6.7.18) and sigil (3.13.15).
+Every item below was re-checked against the 2.13.1 tree on 2026-12-24: still
+open in the code. None waits on cyrius 6.7.24 or on the sigil it folds (3.14.9).
 
 ## The road to 3.0.0
 
@@ -25,7 +24,7 @@ longer waits for one to fire.
 | last 2.15.x | P(-1) hardening pass | PATCH |
 | **2.16.0** | Shared-memory IPC transport, if its benchmark gate passes | MINOR |
 | last 2.16.x | P(-1) hardening pass at the v3.0 cut | PATCH |
-| **3.0.0** | The removals: bare `ERR_*`, `_metrics_arg3` / `_metrics_arg4`, `_majra_map_compact` at the ratelimit and heartbeat sites | MAJOR |
+| **3.0.0** | The removals: bare `ERR_*`, `_metrics_arg3` / `_metrics_arg4` | MAJOR |
 
 - **One capability per MINOR.** [`semver.md`](semver.md) reserves PATCH for
   fixes, performance and documentation with no API change. Each item that adds
@@ -38,8 +37,6 @@ longer waits for one to fire.
   line's patches are known.
 - **Other patches do not move the sequence.** Pin bumps, fixes and CI work take
   the next free 2.N.x on whatever line is current.
-- **Pulling forward.** `_majra_map_compact` retires in the next PATCH if its
-  consumer-pin trigger fires before 3.0.0.
 
 ---
 
@@ -53,7 +50,8 @@ from its own accept loop.
 **Scope**: an accept / serve loop that subscribes each connection to the hub
 and forwards matching messages as text frames, honouring `max_connections`,
 with an idle timeout on the handshake read (today's byte-at-a-time read has
-none) and UTF-8 validation on inbound text frames.
+none) and UTF-8 validation on inbound text frames. The validator exists since
+cyrius 6.7.23: `unicode_utf8_valid(src, len)` in `lib/unicode/utf8.cyr`.
 **Pinned**: 2.14.0. It had waited for a consumer that wants browser fan-out from
 majra rather than its own loop.
 
@@ -104,26 +102,6 @@ Since 2.12.0 the four wider metrics hooks receive their third and fourth
 arguments as parameters; the globals are still written only for callbacks that
 read them, and are deprecated in [`semver.md`](semver.md). They go at 3.0.0.
 
-### Retire `_majra_map_compact` at the ratelimit and heartbeat sites
-
-cyrius 6.6.20's `lib/hashmap.cyr` counts `map_delete`'s tombstones and
-rebuilds on a new-key insert, so under the pinned stdlib the sweep-time
-compaction in `ratelimit_evict_stale`, `sliding_window_evict_stale` and both
-heartbeat status sweeps never fires (2.12.0's `_ratelimit_evict_lru`, behind
-both `*_evict_to` calls, carries the same call for the same reason) (the expanded suite starves those maps by
-hand to reach it). It stays because a bundle compiles against the *consumer's*
-stdlib, and on an older hashmap it is what keeps a churned limiter from probing
-every slot under its lock. `relay.cyr`'s `seen` keeps it regardless — its drops
-write tombstones the stdlib never counts.
-
-**Scope**: delete the five call sites and the two hand-starve test halves that
-exist only to reach them; keep the helper and relay's tests.
-**Pinned**: 3.0.0 at the latest. **Pulled forward** to the next PATCH once every
-consumer in [`state.md`](state.md)'s table pins cyrius ≥ 6.6.20. **Not met at
-2.12.2** (local checkouts, 2026-10-30): daimon and hoosh pin 6.6.6, agnosai
-6.6.14, stiva 6.6.10, ifran 6.6.2; sutra and secureyeoman carry no
-`cyrius.cyml`.
-
 **Gate**: the P(-1) pass at the v3.0 cut (the last 2.16.x). Nothing else in 2.x
 is scheduled to break.
 
@@ -131,19 +109,7 @@ is scheduled to break.
 
 ## Waiting on upstream
 
-**Nothing blocks a pinned release.** Re-checked at 2.13.0 against cyrius 6.7.18
-and sigil 3.13.15:
-
-- **patra logs a failed before-image read as a zero page.** Filed 2026-10-31 as
-  patra's `docs/development/issues/2026-10-31-wal-before-image-read-error-logged-as-zeros.md`.
-  - An `EIO` on that read inside a transaction leaves an all-zero undo record.
-    A rollback, or crash recovery, then writes zeros over the live page.
-  - If that page is the header, the whole queue file is lost.
-  - `patra_queue_enqueue`'s rollback path reaches it.
-  - majra takes the fix with the first cyrius pin that folds it: a PATCH on the
-    current line. No cyrius tag folds it yet (re-checked at 2.12.4).
-  - If patra ships the read-fault seam the issue asks for, the patra-queue suite
-    gains a rollback-after-read-fault test.
+Nothing. Re-checked at 2.13.1 against cyrius 6.7.24 and the folds it ships.
 
 ---
 
@@ -158,12 +124,3 @@ and sigil 3.13.15:
   includes Ed25519 verification strictness (RFC 8032 §5.1.7's `S < L` check,
   small-order point rejection): majra delegates, and records the delegation in
   [`threat-model.md`](threat-model.md) rather than duplicating it.
-
----
-
-## Upstream cleanup (not majra work)
-
-- cyrius `lib/thread.cyr` `chan_new` multiplies `cap * 8` unchecked (found by
-  the 2.8.1 sweep; still so at the 6.7.18 tag — the zero-allocation half has
-  been checked since 6.6.20). majra is not exposed: `relay_with_capacity` caps a
-  ring at 16,777,216 slots.

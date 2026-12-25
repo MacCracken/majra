@@ -12,7 +12,7 @@ backends. Written in Cyrius with zero external dependencies.
 |------|------|------------|
 | **Memory safety** | Buffer overflows, use-after-free | Manual memory via freelist (size-class isolation) and bump allocator; struct layouts documented with offsets |
 | **Concurrency** | Data races, deadlocks | Mutex + futex primitives from the Cyrius stdlib, one lock per structure; atomics for counters and the shared relay-message refcount (2.10.1) |
-| **PostgreSQL transport & auth** | Password and every query and result row cross the wire in cleartext | **No TLS, no SSLRequest, cleartext-password auth only.** Fails closed on SCRAM (auth type 10) rather than downgrading. Use ONLY over loopback or an already-confidential channel — a unix-socket proxy, a TLS-terminating sidecar, a WireGuard/VPN link. SCRAM-SHA-256 + SSLRequest is a roadmap item. |
+| **PostgreSQL transport & auth** | Credential and data disclosure, a server impersonated | Since 2.13.0, `pg_connect_tls` runs TLS with the certificate **always verified** against `ca_file` or the system roots and bound to `server_name`; a server that declines TLS is refused. Both connects authenticate with SCRAM-SHA-256 or a cleartext password, whichever the server asks for; under SCRAM the password never crosses the wire and the server's signature is checked. MD5 and every other method are refused. ⚠ **`pg_connect` is plaintext:** queries and rows cross in the clear, and an active attacker can answer with a cleartext-password request and read the password. Use it ONLY over loopback or an already-confidential channel (a unix-socket proxy, a WireGuard/VPN link). There is no channel binding (SCRAM-SHA-256-PLUS). |
 | **Denial of service** | Unbounded memory growth | Admin requests allocate from a per-handle arena reset after each one (2.10.1). Caller-driven TTL eviction on the keyed collections (`ratelimit_evict_stale`, `sliding_window_evict_stale`, `relay_evict_stale_dedup`), and since 2.12.0 a hard key cap for the two limiters (`ratelimit_evict_to`, `sliding_window_evict_to`) that holds under key-spraying, where TTL eviction cannot — **the consumer must schedule these; nothing sweeps automatically.** Heartbeat evicts autonomously via `eviction_cycles`. Pubsub subscribers are released only by explicit `pubsub_unsubscribe`, or bounded per-subscriber by a `PUBSUB_LAG_*` policy. |
 | **PostgreSQL injection** | Malformed inputs to persistence layer | Values are **dollar-quoted** by `_pg_add_literal` (`$m_$…$m_$`, the tag one `_` longer than the longest `_` run in the value), so `standard_conforming_strings` no longer matters (2.8.1; it doubled single quotes before, and before 2.6.10 queries were string-interpolated). Simple query protocol only — no prepared statements. |
 | **Redis command injection** | Untrusted keys/values | Commands are RESP arrays built per argument, never string-concatenated |
@@ -70,9 +70,9 @@ responsibly:
 
 - [`docs/development/threat-model.md`](docs/development/threat-model.md) — trust
   boundaries and the full per-module attack-surface table.
-- [`docs/audit/`](docs/audit/) — the four P(-1) hardening audits: 2026-08-22
+- [`docs/audit/`](docs/audit/) — the five P(-1) hardening audits: 2026-08-22
   (115 findings) and its second pass (68, 50 of them regressions the first
-  pass's repairs introduced), 2026-09-15 (130), and 2026-10-15 (12, after two
-  toolchain language bumps).
+  pass's repairs introduced), 2026-09-15 (130), 2026-10-15 (12, after two
+  toolchain language bumps), and 2026-10-31 (4, before the 2.13.0 cut).
 - [`docs/development/semver.md`](docs/development/semver.md) — what a security
   fix may and may not change in a patch release.

@@ -97,11 +97,11 @@ var rc = redis_connect_default();
 redis_set_prefix(rc, "sy:rl:");
 
 # PostgreSQL workflow storage
-# ⚠ LOOPBACK ONLY. majra's PostgreSQL client speaks PLAINTEXT: no SSLRequest,
-# no TLS, and cleartext-password auth only — the password and every query and
-# result row cross the wire unencrypted. It fails closed on SCRAM rather than
-# downgrading. Under a "Distributed Backends" heading this is the one shape the
-# module forbids: do not point it across an untrusted network.
+# ⚠ LOOPBACK ONLY: pg_connect is the plaintext form, so every query and result
+# row crosses the wire unencrypted. Under a "Distributed Backends" heading this
+# is the one shape the module forbids: do not point it across an untrusted
+# network. pg_connect_tls (2.13.0) is the form for a server on another host. Both
+# speak SCRAM-SHA-256, so the server needs no weaker `password` rule.
 var pg = pg_connect("127.0.0.1", 5432, "postgres", "sydb", "password");
 pg_init_workflow_tables(pg);
 ```

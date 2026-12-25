@@ -71,14 +71,13 @@ fn map_evict(m, predicate_fn) {
 # the count of state-0 slots the caller's sweep walk just saw. Returns 1 if it
 # rebuilt.
 #
-# ⚠ Before cyrius 6.6.20 lib/hashmap.cyr grew on LIVE count only and never
-# rehashed tombstones out, and `_map_find` stops only at an empty slot — so
-# under key churn the empties trended to zero and every miss (each new client's
-# first check) probed all `cap` slots while holding the caller's mutex. 6.6.20
-# counts map_delete's tombstones and rebuilds on a new-key insert, so for the
-# ratelimit and heartbeat maps this no longer fires under the pinned stdlib; it
-# stays for consumers building a bundle against an older one, and relay's
-# `seen` still needs it — its drops write tombstones the stdlib never counts.
+# ⚠ Only relay's dedup table needs this. `_map_find` stops at an empty slot, so
+# a table without any probes all `cap` slots on every miss, under the caller's
+# mutex. lib/hashmap.cyr counts the tombstones map_delete leaves and rebuilds
+# on a new-key insert, which keeps every other map clear of that; relay's
+# `_relay_dedup_drop_slot` tombstones its slot directly, and the stdlib never
+# counts those. (The ratelimit and heartbeat sweeps called this too until
+# 2.13.1, for consumers on a stdlib older than cyrius 6.6.20.)
 # Below cap/4 empties, copy the live pairs out, map_clear, and re-insert: the
 # live count already fit this capacity, so no grow and no bump allocation.
 # Key/value pointers are re-stored as-is.
@@ -120,52 +119,32 @@ fn _majra_map_compact(m, empties) {
 # vec majra hands back to a caller was unreclaimable memory — the leak the
 # 2.8.1 audit found behind pg_query's rows, Redis array replies and the
 # heartbeat status sweep. These build the same lib/vec.cyr layout on the
-# FREELIST instead, so `_majra_vec_free` really returns it.
+# FREELIST instead, through lib/freelist.cyr's fl_allocator(), so
+# `_majra_vec_free` really returns it.
 #
 # ⚠ Push through `_majra_vec_push`, never `vec_push`: the stdlib wrapper grows
-# via `default_alloc()` (bump) and abandons the old buffer. This one grows
-# through the freelist allocator and frees the buffer the grow abandoned —
-# safe because nothing else can hold it.
-var _majra_fl_allocator_v = 0;
-
-fn _majra_fl_alloc_fn(state, size)                     { return fl_alloc(size); }
-fn _majra_fl_free_fn(state, ptr)                       { if (ptr != 0) { fl_free(ptr); } return 0; }
-fn _majra_fl_reset_fn(state)                           { return 0; }
-
-fn _majra_fl_realloc_fn(state, old_ptr, old_size, new_size) {
-    var p = fl_alloc(new_size);
-    if (p == 0) { return 0; }
-    if (old_ptr != 0) {
-        var n = old_size;
-        if (new_size < n) { n = new_size; }
-        memcpy(p, old_ptr, n);
-        fl_free(old_ptr);
-    }
-    return p;
-}
-
-fn _majra_fl_allocator() {
-    if (_majra_fl_allocator_v == 0) {
-        _majra_fl_allocator_v = allocator_new(&_majra_fl_alloc_fn, &_majra_fl_realloc_fn,
-          &_majra_fl_free_fn, &_majra_fl_reset_fn, 0);
-    }
-    return _majra_fl_allocator_v;
-}
-
+# on the bump heap and leaves the freelist buffer behind.
+#
+# ⚠ Never free the buffer a grow leaves. Since cyrius 6.7.21 `vec_push_a` and
+# `map_set_a` give it back to the allocator themselves. Through 2.13.0 majra
+# freed it here, because the older stdlib abandoned it; on 6.7.21 or newer that
+# was a double free, after which two fl_alloc calls returned the same block.
+# fl_allocator() arrived in the same release, so a bundle built on an older
+# cyrius stops at an undefined function rather than leaking those buffers.
 fn _majra_vec_new() {
-    return vec_new_a(_majra_fl_allocator());
+    return vec_new_a(fl_allocator());
 }
 
 fn _majra_vec_push(v, val) {
     if (v == 0) { return 0 - 1; }
-    var old = load64(v);
-    var rc = vec_push_a(_majra_fl_allocator(), v, val);
-    var now = load64(v);
-    if (rc == 0 && now != old && old != 0) { fl_free(old); }
-    return rc;
+    return vec_push_a(fl_allocator(), v, val);
 }
 
 # Release a vector built by _majra_vec_new. Elements are the caller's business.
+fn _majra_vec_free(v) {
+    return vec_free_a(fl_allocator(), v);
+}
+
 # --- Released lists (2.11.0) ---
 #
 # Release a list majra handed out: hb_list_by_status / chb_list_by_status,
@@ -182,20 +161,15 @@ fn majra_list_free(v) {
 # --- Releasable cstr maps (2.10.1) ---
 #
 # The freelist twin of map_new for majra-internal maps that must be torn down.
-# ⚠ Set through `_majra_map_set`, never `map_set`: a rehash allocates the new
-# slot array through the map's allocator and abandons the old one (lib/hashmap
-# `_map_rehash_a`), so this frees the superseded array — safe because nothing
-# else can hold it. An in-place rebuild (cyrius 6.6.20+) keeps the array.
+# ⚠ Set through `_majra_map_set`, never `map_set`: a rehash through the bump
+# allocator would leave the freelist slot array behind. The rehash gives the
+# outgrown array back itself — see the note on `_majra_vec_push`.
 fn _majra_map_new() {
-    return map_new_a(_majra_fl_allocator());
+    return map_new_a(fl_allocator());
 }
 
 fn _majra_map_set(m, key, value) {
-    var old = load64(m);
-    var rc = map_set_a(_majra_fl_allocator(), m, key, value);
-    var now = load64(m);
-    if (now != old && old != 0) { fl_free(old); }
-    return rc;
+    return map_set_a(fl_allocator(), m, key, value);
 }
 
 # Frees the slot array and the header. Keys and values are the caller's.
@@ -203,12 +177,5 @@ fn _majra_map_free(m) {
     if (m == 0) { return 0; }
     fl_free(load64(m));
     fl_free(m);
-    return 0;
-}
-
-fn _majra_vec_free(v) {
-    if (v == 0) { return 0; }
-    fl_free(load64(v));
-    fl_free(v);
     return 0;
 }

@@ -191,7 +191,8 @@ fn _pg_send_full(conn, buf, len) {
 # buffers (about 175 KB for TLS 1.3) from the allocator it is given, and with
 # none it takes them from the bump heap, which never frees: a client that
 # reconnected leaked that much per connection. An arena lives on the bump heap
-# too, so one per connection would leak the same way. Instead a closed
+# too: before cyrius 6.7.22 one per connection leaked the same way, and since
+# then arena_free gives back its chunks but not its header. Instead a closed
 # connection's arena is reset and kept here, and the next pg_connect_tls takes
 # it: memory is bounded by the most TLS connections ever open at once.
 var _pg_tls_pool = 0;        # _majra_vec of reset arenas
