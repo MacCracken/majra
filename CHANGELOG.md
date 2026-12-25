@@ -74,10 +74,12 @@ built on one.** Move the pin and the majra tag together.
   - The key-churn test held the sweeps' own rebuild, reached by writing tombstones by hand. It now
     holds what matters to a caller: 800 passing keys through a table with 9 live ones, which keeps
     every live key and its counters and never lets the empty slots fall below a quarter.
-- **`tests/test_patra_queue.tcyr`: 101 → 113.** Each page read of an enqueue is made to fail in
-  turn, alone and with a page write failing after it. Every such enqueue returns 0 and leaves the
-  committed bytes as they were; the next one commits, and the file opens again with every job. With
-  patra 1.16's behaviour put back, 5 checks fail and the file is refused as "invalid magic".
+- **`tests/test_patra_queue.tcyr`: 101 → 113.** Eight of the eleven page reads of an enqueue are
+  made to fail in turn, alone and with one of its first three page writes set to fail too. (The other
+  three read the header again, where patra has no way to inject a fault.) Every enqueue that meets a
+  failed read returns 0 and leaves the committed bytes as they were; the next one commits, and the
+  file opens again with every job. With patra 1.16's behaviour put back, 5 checks fail and the file
+  is refused as "invalid magic".
 
 - **Two tests no longer depend on the machine keeping up.** The 20,000-key spray test ran a limiter
   that refills one token a second and assumed the keys went in within that second. On a loaded

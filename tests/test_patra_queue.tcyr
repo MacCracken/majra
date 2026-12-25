@@ -390,13 +390,14 @@ fn test_patra_queue_open_close_bump() {
 # 2.13.1: a transaction logs each page before it changes it. Through patra 1.16
 # a failed read of that page was logged as zeros, so the rollback of an enqueue
 # wrote zeros over the live page, and over the header it lost the whole file
-# (patra 1.17.0 refuses the write instead). Fail each page read of an enqueue in
-# turn, the reads that log a page and the ordinary ones, alone and with one of
-# its page writes failing after it: the enqueue reports 0 and every byte of the
-# committed file is as it was. (A page the
-# enqueue had added may stay past the end: the restored header does not count
-# it, and the next enqueue takes it.) The `_pt_*` names are patra's own fault
-# seams.
+# (patra 1.17.0 refuses the write instead). Fail eight of the eleven page reads
+# of an enqueue in turn, the reads that log a page and the ordinary ones, alone
+# and with one of its first three page writes set to fail too: the enqueue
+# reports 0 and every byte of the committed file is as it was. The other three
+# reads take the header again through patra_hdr_read, which has no fault seam.
+# (A page the enqueue had added may stay past the end: the restored header does
+# not count it, and the next enqueue takes it.) The `_pt_*` names are patra's
+# own fault seams.
 fn test_patra_queue_read_fault_rolls_back() {
     patra_init();
     var p = "/tmp/majra_patra_read_fault.patra";
@@ -450,7 +451,7 @@ fn test_patra_queue_read_fault_rolls_back() {
         }
         k = k + 1;
     }
-    assert(faults >= 2, "read fault: the header's read and a page's read both failed at least once");
+    assert(faults > 4, "read fault: reads at more than one position failed");    # one gives 4 at most
     assert_eq(refused, faults, "read fault: every enqueue that met one returned 0");
     assert_eq(changed, 0, "read fault: and left every committed byte as it was");
     assert_eq(landed, 41, "read fault: the next enqueue on the same handle commits");
