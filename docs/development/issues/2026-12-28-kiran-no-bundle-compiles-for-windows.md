@@ -1,0 +1,55 @@
+# No bundle compiles for Windows, though most modules do — kiran needs the relay there
+
+**Status:** 🟡 **OPEN**
+**Filed:** 2026-12-28, by kiran (its [port plan](https://github.com/MacCracken/kiran/blob/main/docs/development/kiran-port-plan.md), row L7). Measured at
+majra **2.13.1** (latest tag, worktree clean) with cyrius **6.7.24**; Windows programs were run under Wine.
+**Kind:** a request, not a regression. `docs/development/state.md` says "Windows is not a majra target".
+**Severity:** P3. Nothing is broken on the targets majra has. kiran's port is built for Linux x86_64, Linux aarch64 and Windows, and its multiplayer
+part can't be on Windows as long as majra isn't.
+**Component:** `src/queue.cyr:236`, `:279`; `src/barrier.cyr:296`, `:438`; `src/dag.cyr:416`, `:537`; `src/ipc.cyr:201`, `:264`, `:294`
+
+## 1. What was measured
+
+A program that includes one bundle, with the leaves of its `.deps` file, and an empty `main`:
+
+| Bundle | Linux x86_64 | Windows |
+|---|---|---|
+| `majra`, `majra-signed`, `majra-admin`, `majra-backends` | builds | refused: `undefined variable 'SYS_FUTEX'`, `'FUTEX_WAIT'`, `'FUTEX_WAKE'` |
+
+The same with one module at a time, on top of `error`, `counter`, `envelope`, `namespace` and `metrics`:
+
+| Module | Windows |
+|---|---|
+| `relay`, `pubsub`, `ratelimit`, `heartbeat`, `transport` | builds |
+| `ipc` | builds, with a warning that `sys_lstat`, `sys_fchmod` and `sys_accept4` are undefined. A program that calls it would be refused |
+| `queue`, `barrier`, `dag` | refused, each for its own two futex calls |
+| `fleet` | not tried by itself: it needs `queue` |
+
+**The relay works on Windows, not only compiles.** One program with a subscriber, a broadcast, and two threads that send 500 messages each prints the same
+six lines on Linux x86_64, on aarch64 (qemu) and on Windows (three runs): all 1,000 messages arrive, and their numbers add up.
+
+`signed_envelope`, `ws`, `admin` and the backends were not tried by themselves.
+
+## 2. What is asked for
+
+kiran calls three things: `relay_new`, `relay_node_id` and `relay_broadcast`. Either of these would do:
+
+1. **A bundle without the futex modules** (smallest). For example `[lib.relay]` with `error`, `counter`, `envelope`, `namespace`, `metrics`, `relay`, and
+   perhaps `pubsub`, `ratelimit` and `heartbeat`. By the table above it builds on Windows today, and no source file changes. It is also smaller for
+   anybody who only wants the relay.
+2. **Windows as a target of the core bundle.** The six futex calls go through two functions of majra's own, "wait while this cell has this value" and
+   "wake", with a Windows side. The stdlib's `lib/sync_windows.cyr` finds `WaitOnAddress` and `WakeByAddressSingle` in kernelbase already, but only for its
+   mutex. Three points to watch: a futex compares 4 bytes, where the mutex waits on 8; `barrier` and `dag` wake every waiter, which is
+   `WakeByAddressAll`; and `ipc` has no Unix sockets there, so its functions would need an answer that says so.
+
+The first is enough for kiran. The second is for majra to weigh, if others ask for Windows too.
+
+## 3. Until then
+
+Nobody is held up. kiran's port reaches multiplayer late (its phase 9.1). If there is no such bundle by then, kiran's messages, prediction,
+interpolation and interest areas are on Windows, and its relay calls answer there with an error.
+
+## 4. Done when
+
+A program that includes the bundle and calls `relay_new` and `relay_broadcast` builds with `cyrius build --win` without an undefined name and runs, and
+`distlib` no longer warns of undefined names on Windows for that bundle.
