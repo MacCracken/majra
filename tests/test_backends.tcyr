@@ -2690,6 +2690,224 @@ fn test_eipc_parked_close() {
     println("  eipc_parked_close: ok");
 }
 
+# --- 2.13.4: closing while another thread is sending -------------------------
+
+var _cs_e = 0;
+var _cs_buf = 0;
+var _cs_len = 0;
+var _cs_err = 0;
+var _cs_sent = 0;
+var _cs_closed = 0;
+
+# A pair with the smallest buffers the system gives, so that a send parks after
+# a few KB: AES-GCM is slow under qemu, and big frames would time that instead.
+fn _cs_pair() {
+    var a = _tb_pair();
+    var b = rethi();
+    #ifndef CYRIUS_TARGET_AGNOS
+    var level = 0xFFFF;             # SOL_SOCKET, SO_SNDBUF and SO_RCVBUF
+    var snd = 0x1001;
+    var rcv = 0x1002;
+    #ifdef CYRIUS_TARGET_LINUX
+    level = 1;
+    snd = 7;
+    rcv = 8;
+    #endif
+    var size[8];
+    store64(&size, 4096);
+    _net_os_setopt(a, level, snd, &size, 4);
+    _net_os_setopt(b, level, rcv, &size, 4);
+    #endif
+    ret2(a, b);
+}
+
+# Sends _cs_len bytes until a send fails, at most `n` times.
+fn _cs_sender(n) {
+    var i = 0;
+    while (i < n) {
+        var t, v = encrypted_ipc_send(_cs_e, _cs_buf, _cs_len);
+        if (is_err_result(t)) { _cs_err = 1; break; }
+        i = i + 1;
+    }
+    atomic_store(&_cs_sent, 1);
+    return 0;
+}
+
+fn _cs_closer(arg) {
+    encrypted_ipc_close(_cs_e);
+    atomic_store(&_cs_closed, 1);
+    return 0;
+}
+
+fn _cs_begin(e, len) {
+    _cs_e = e;
+    _cs_len = len;
+    _cs_err = 0;
+    _cs_sent = 0;
+    _cs_closed = 0;
+    if (_cs_buf == 0) {
+        _cs_buf = fl_alloc(60000);
+        memset(_cs_buf, 7, 60000);
+    }
+    return 0;
+}
+
+# close waited for the send mutex before it shut the socket down, and a sender
+# whose peer has stopped reading holds that mutex across its write. So the one
+# call that could end the write waited for it, forever.
+fn test_eipc_close_ends_a_parked_send() {
+    var key[32];
+    memset(&key, 14, 32);
+    var a = _cs_pair();
+    var b = rethi();
+    _cs_begin(encrypted_ipc_new(a, &key, ENCRYPTED_IPC_INITIATOR), 60000);
+    _tb_eipc_hs(b, ENCRYPTED_IPC_RESPONDER);
+    _tb_wd_arm();
+    var th = thread_create(&_cs_sender, 1000);
+    sleep_ms(300);
+    assert_eq(atomic_load(&_cs_sent), 0, "the sender is parked on a peer that does not read");
+    encrypted_ipc_close(_cs_e);
+    thread_join(th);
+    _tb_wd_disarm();
+    assert_eq(_cs_err, 1, "close ends the send, with Err");
+    assert_eq(load64(_cs_e), -1, "fd released");
+    assert_eq(load64(_cs_e + 8), 0, "key wiped and freed");
+    sock_close(b);
+    encrypted_ipc_free(_cs_e);
+
+    # The first send also reads the peer's hello, with the same mutex held.
+    a = _tb_pair_raw();
+    b = rethi();
+    _cs_begin(encrypted_ipc_new(a, &key, ENCRYPTED_IPC_INITIATOR), 1);
+    _tb_wd_arm();
+    th = thread_create(&_cs_sender, 1);
+    sleep_ms(200);
+    assert_eq(atomic_load(&_cs_sent), 0, "a first send waits for the peer's hello");
+    encrypted_ipc_close(_cs_e);
+    thread_join(th);
+    _tb_wd_disarm();
+    assert_eq(_cs_err, 1, "close ends that too");
+    sock_close(b);
+    encrypted_ipc_free(_cs_e);
+    println("  eipc_close_ends_a_parked_send: ok");
+}
+
+# A peer that IS reading still gets the frame that was on its way.
+fn test_eipc_close_lets_a_send_finish() {
+    var key[32];
+    memset(&key, 15, 32);
+    var a = _cs_pair();
+    var b = rethi();
+    var peer = encrypted_ipc_new(b, &key, ENCRYPTED_IPC_RESPONDER);
+    _cs_begin(encrypted_ipc_new(a, &key, ENCRYPTED_IPC_INITIATOR), 60000);
+    # A grace no slow machine can use up: this is about the order, not the time.
+    var grace = _EIPC_CLOSE_GRACE_NS;
+    _EIPC_CLOSE_GRACE_NS = 12000000000;
+    _tb_wd_arm();
+    var ts = thread_create(&_cs_sender, 1);
+    sleep_ms(200);
+    var tc = thread_create(&_cs_closer, 0);
+    sleep_ms(100);
+    var t, v = encrypted_ipc_recv(peer);
+    assert_eq(is_err_result(t), 0, "a frame on its way when close is called arrives");
+    if (is_err_result(t) == 0) {
+        assert_eq(load64(v), 60000, "whole");
+        encrypted_ipc_payload_free(v);
+    }
+    thread_join(ts);
+    thread_join(tc);
+    _tb_wd_disarm();
+    _EIPC_CLOSE_GRACE_NS = grace;
+    assert_eq(_cs_err, 0, "its send succeeded");
+    assert_eq(is_err_result(encrypted_ipc_send(_cs_e, "x", 1)), 1, "and none starts after it");
+    assert_eq(is_err_result(encrypted_ipc_recv(peer)), 1, "the peer then sees the end");
+    encrypted_ipc_close(peer);
+    encrypted_ipc_free(peer);
+    encrypted_ipc_free(_cs_e);
+    println("  eipc_close_lets_a_send_finish: ok");
+}
+
+var _cc_go = 0;
+var _cc_left = 0;
+var _cc_broken = 0;
+
+fn _cc_closer(arg) {
+    while (atomic_load(&_cc_go) == 0) { }
+    encrypted_ipc_close(_cs_e);
+    atomic_fetch_add(&_cc_left, 0 - 1);
+    return 0;
+}
+
+# Opens socket pairs, which reuse the number being released, and checks that
+# nobody else shuts them down.
+fn _cc_bystander(arg) {
+    var c[8];
+    while (atomic_load(&_cc_go) == 0) { }
+    while (atomic_load(&_cc_left) > 0) {
+        var a = _tb_pair_raw();
+        var b = rethi();
+        if (sock_send_all(a, "ping", 4) != 4) { _cc_broken = _cc_broken + 1; }
+        elif (_tb_read(b, &c, 4) != 4) { _cc_broken = _cc_broken + 1; }
+        sock_close(a);
+        sock_close(b);
+    }
+    return 0;
+}
+
+# close shuts the socket down with neither mutex held. Two threads closing one
+# handle must still release its number once, and the later one must not shut
+# down a socket that has been given the number since.
+fn test_eipc_two_closers() {
+    var key[32];
+    memset(&key, 16, 32);
+    var i = 0;
+    var bad = 0;
+    _cc_broken = 0;
+    _tb_wd_arm();
+    while (i < 150) {
+        var a = _tb_pair_raw();
+        var b = rethi();
+        _cs_e = encrypted_ipc_new(a, &key, ENCRYPTED_IPC_INITIATOR);
+        _cc_go = 0;
+        _cc_left = 2;
+        var t1 = thread_create(&_cc_closer, 0);
+        var t2 = thread_create(&_cc_closer, 0);
+        var t3 = thread_create(&_cc_bystander, 0);
+        atomic_store(&_cc_go, 1);
+        thread_join(t1);
+        thread_join(t2);
+        thread_join(t3);
+        if (load64(_cs_e) != 0 - 1 || load64(_cs_e + 8) != 0) { bad = bad + 1; }
+        encrypted_ipc_free(_cs_e);
+        sock_close(b);
+        i = i + 1;
+    }
+    _tb_wd_disarm();
+    assert_eq(bad, 0, "two closers leave the handle closed, 150 times");
+    assert_eq(_cc_broken, 0, "and never touch a socket opened under the released number");
+
+    # The loop above seldom lands in that window, which is a few instructions
+    # wide. So hold the lock that closes it: nobody may shut the number down
+    # while its release could be under way.
+    var a2 = _tb_pair();
+    var b2 = rethi();
+    var buf[64];
+    _cs_begin(encrypted_ipc_new(a2, &key, ENCRYPTED_IPC_INITIATOR), 1);
+    assert_eq(_tb_read(b2, &buf, 64), _EIPC_HELLO_LEN, "the hello is all that was sent");
+    _tb_wd_arm();
+    mutex_lock(_cs_e + 72);
+    var tc = thread_create(&_cs_closer, 0);
+    sleep_ms(200);
+    assert(_tb_read_now(b2, &buf, 64) < 0, "close leaves the socket alone while the descriptor lock is held");
+    mutex_unlock(_cs_e + 72);
+    thread_join(tc);
+    _tb_wd_disarm();
+    assert_eq(_tb_read(b2, &buf, 64), 0, "and shuts it down after");
+    encrypted_ipc_free(_cs_e);
+    sock_close(b2);
+    println("  eipc_two_closers: ok");
+}
+
 # 2.8.1: rekey took the recv mutex too, so a client parked waiting for a reply
 # could not rekey — or send the request the reply depends on.
 fn test_eipc_parked_rekey() {
@@ -2742,9 +2960,13 @@ fn _resp_thr(arg) {
     var rc = _mk_conn(b);
     var ok = 1;
     var round = 0;
+    var rounds = 60;
+    #ifdef CYRIUS_TARGET_WIN
+    rounds = 20;            # wine takes each of these calls through one process
+    #endif
     # 50 writes then 50 reads per round: pre-writing everything would block on
     # AF_UNIX truesize accounting after ~1000 small writes.
-    while (round < 60) {
+    while (round < rounds) {
         var i = 0;
         while (i < 50) {
             if (arg == 1) { sock_send_all(a, "+AAAAAAAAAAAA\r\n", 15); }
@@ -2755,11 +2977,11 @@ fn _resp_thr(arg) {
         while (i < 50) {
             var r = _resp_read_reply(rc);
             if (arg == 1) {
-                if (redis_is_alive(rc) == 0 || r == 0) { ok = 0; i = 50; round = 60; }
-                elif (_tb_cstr_is(r, "AAAAAAAAAAAA") == 0) { ok = 0; i = 50; round = 60; }
+                if (redis_is_alive(rc) == 0 || r == 0) { ok = 0; i = 50; round = rounds; }
+                elif (_tb_cstr_is(r, "AAAAAAAAAAAA") == 0) { ok = 0; i = 50; round = rounds; }
                 else { resp_reply_free(r); }
             } else {
-                if (redis_is_alive(rc) == 0 || r != 123456789012) { ok = 0; i = 50; round = 60; }
+                if (redis_is_alive(rc) == 0 || r != 123456789012) { ok = 0; i = 50; round = rounds; }
             }
             i = i + 1;
         }
@@ -3324,6 +3546,9 @@ fn main() {
     # Threaded — last.
     test_ipc_shutdown_wakes_both();
     test_eipc_parked_close();
+    test_eipc_close_ends_a_parked_send();
+    test_eipc_close_lets_a_send_finish();
+    test_eipc_two_closers();
     test_eipc_parked_rekey();
     test_resp_threads();
     test_pg_connect();

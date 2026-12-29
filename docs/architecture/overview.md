@@ -6,7 +6,7 @@ is a `.cyr` file included via `include` directives in dependency order.
 ## Module Map
 
 ```
-majra (v2.13.3, ~10,865 lines across 22 modules; state.md's `src/` total of 11,739 lines / 23 files also counts the 874-line src/main.cyr self-test entry)
+majra (v2.13.4, ~10,894 lines across 22 modules; state.md's `src/` total of 11,768 lines / 23 files also counts the 874-line src/main.cyr self-test entry)
 │
 │ ── Core (always included) ────────────────────
 ├── error           Error codes (enum) + result helpers

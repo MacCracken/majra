@@ -5,6 +5,54 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.13.4] - 2026-12-29
+
+**`encrypted_ipc_close` no longer hangs while another thread is sending.** One fix, no API change.
+**1,813 assertions** (core 205 · expanded 757 · backends 632 · patra-queue 113 · relay bundle 106),
+plus 47 live.
+
+### Fixed
+
+- **[high] A peer that stopped reading could make `encrypted_ipc_close` wait forever**, on every target.
+  - **Why.** A thread in `encrypted_ipc_send` holds the send mutex across its write. `close` waited for
+    that mutex before it shut the socket down, and the shutdown is what would have ended the write. The
+    receiving side had the same defect until 2.8.1.
+  - **Where else.** A first send to a peer that never says hello parks with the same mutex held. So does
+    an `encrypted_ipc_rekey` while another thread waits for that hello. Closing hung on those too.
+  - **How it showed.** On Linux at 2.13.2, a sender of 1 MB frames to a peer that never read, and a close
+    that had not returned after 3 seconds.
+  - **The fix.** `close` shuts the socket down first. Every thread parked on it gets `Err`, lets go, and
+    `close` goes on to wipe the key and release the descriptor.
+
+### Changed
+
+- **A send in progress still gets to finish.** `close` waits up to 250 ms for it, then ends it. A frame
+  of 1 MB takes about 20 ms to encrypt here, so a peer that is reading gets its frame, as before.
+- **Two threads may close one connection at once.** The shutdown now runs with neither mutex held, so a
+  small lock guards the descriptor: a second closer cannot shut down a number that the first has
+  released and the process has reused. The handle grows from 72 to 80 bytes, at its end.
+
+### Tests
+
+- **`tests/test_backends.tcyr`: 616 → 632** (610 and 2 skipped on Windows). A close with a sender parked in
+  its write and one parked in the handshake; a frame that is on its way when `close` is called, which
+  arrives whole; two closers, 150 times over, beside a thread that keeps reusing the descriptor number;
+  and a closer that has to wait while the test holds the descriptor lock.
+- The two-connection RESP test runs 20 rounds on Windows, not 60. Wine passes every socket call through
+  one process, and on a machine with a load above 50 the test ran into its 15-second limit.
+
+### Verified
+
+- **The tests fail without the fix.** Four broken versions are each caught, three runs out of three: the
+  old order, no descriptor lock, no wait for a send in progress, and a number kept after its release.
+- **CI's steps, run here from a clean copy of the tree**, all pass, the live suite's 47 included. Under
+  `qemu-aarch64` 11.1.3 each of the five suites is clean 25 times out of 25.
+- **The backends suite** another 60 times natively and 18 under wine 11.23, all clean.
+- **On a real Windows machine** (10.0.26300): four rounds of every suite, fuzz harness and example, all
+  clean.
+- `cyrius audit` still exits 1 for its docs stage alone: 351 functions without a comment, one fewer than
+  before.
+
 ## [2.13.3] - 2026-12-29
 
 **Every bundle builds and runs on Windows.** 2.13.2 brought the relay there; the core, signed, admin

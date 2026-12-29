@@ -143,7 +143,7 @@ fn majra_base64_decode(data, len) {
 var ENCRYPTED_IPC_INITIATOR = 0;
 var ENCRYPTED_IPC_RESPONDER = 1;
 
-# EncryptedIpc struct (72 bytes):
+# EncryptedIpc struct (80 bytes):
 #   offset  0: ipc_fd (i64) — underlying IPC file descriptor
 #   offset  8: key (i64) — ptr to the key block; its first 32 bytes are the key
 #   offset 16: send_counter (i64) — nonce counter
@@ -153,6 +153,7 @@ var ENCRYPTED_IPC_RESPONDER = 1;
 #   offset 48: peer_counter (i64) — highest peer counter accepted, -1 initially
 #   offset 56: closed (i64) — 1 once encrypted_ipc_close or a fatal recv ran
 #   offset 64: recv_mutex (i64) — guards the receive half INDEPENDENTLY
+#   offset 72: fd_mutex — a mutex cell in place: guards ipc_fd's release
 #
 # Key block (_EIPC_KBLK_SIZE bytes, private — not part of the layout above):
 #   +0  : 32-byte AES-256 key
@@ -161,16 +162,22 @@ var ENCRYPTED_IPC_RESPONDER = 1;
 #   +48 : key lock (mutex) — guards the key bytes and peer_counter
 #   +56 : scratch for a salt being drawn
 #
-# ⚠ THREE locks, deliberately. The send mutex serialises the nonce counter and
+# ⚠ FOUR locks, deliberately. The send mutex serialises the nonce counter and
 # write ordering; the recv mutex serialises read ordering and is held across
 # ipc_recv_frame — a BLOCKING read(2). 2.6.9 put both halves under one mutex, so
 # a receiver parked on a silent peer blocked every send: for request/response a
 # self-deadlock. 2.6.10 split them but still had rekey and close take the recv
 # mutex, which recreated the same wedge through those two calls. So: rekey takes
 # send + key lock and NEVER the recv mutex; recv takes the key lock only around
-# the replay check and decrypt, never across I/O; close shuts the socket down
-# (waking the parked reader) before it takes the recv mutex. Lock order is
-# send -> key, recv -> key, send -> recv; nothing takes them the other way.
+# the replay check and decrypt, never across I/O; close shuts the socket down,
+# waking whatever is parked on it, before it waits for either of them. Lock
+# order is send -> key, recv -> key, send -> recv; nothing takes them the other
+# way.
+#
+# The fd lock exists for that shutdown, which holds neither mutex: without it a
+# second closer could read the number just before the first one releases it, and
+# shut down whatever the process had opened under it since. It is the innermost
+# lock, and nothing that can block happens under it.
 #
 # ⚠ THE ROLE ARGUMENT IS LOAD-BEARING AES-GCM SAFETY, NOT BOOKKEEPING.
 #
@@ -216,6 +223,10 @@ var _EIPC_KBLK_SIZE = 136;
 var _EIPC_HELLO_MAGIC = "MJEIPCv1";
 var _EIPC_HELLO_LEN = 32;
 var _EIPC_HS_INFO = "majra-eipc-session-v1";
+
+# How long encrypted_ipc_close lets a send in progress finish before it ends it.
+# A peer that is reading takes a frame well within this.
+var _EIPC_CLOSE_GRACE_NS = 250000000;
 
 # Draw `n` bytes of CSPRNG into `dst`. Fails closed: a predictable salt is the
 # (key, nonce) reuse this exists to prevent.
@@ -330,7 +341,7 @@ fn _eipc_draw_salt(blk) {
 fn encrypted_ipc_new(ipc_fd, key_ptr, role) {
     if (role != ENCRYPTED_IPC_INITIATOR && role != ENCRYPTED_IPC_RESPONDER) { return 0; }
     aes_gcm_global_init();
-    var e = fl_alloc(72);
+    var e = fl_alloc(80);
     if (e == 0) { return 0; }
     var blk = fl_alloc(_EIPC_KBLK_SIZE);
     if (blk == 0) { fl_free(e); return 0; }
@@ -356,6 +367,7 @@ fn encrypted_ipc_new(ipc_fd, key_ptr, role) {
     store64(e + 48, -1);
     store64(e + 56, 0);
     store64(e + 64, mutex_new());
+    store64(e + 72, 0);                 # a zeroed cell is a free lock
     return e;
 }
 
@@ -546,7 +558,7 @@ fn encrypted_ipc_send(e, data, len) {
 }
 
 # Tear down a connection whose framing or peer can no longer be trusted.
-# Caller must hold the recv mutex.
+# Caller must hold the send or the recv mutex.
 #
 # ⚠ shutdown(2), NOT close(2). This runs without the send mutex, so a concurrent
 # encrypted_ipc_send may already hold the fd number and be blocked mid-write —
@@ -559,7 +571,15 @@ fn encrypted_ipc_send(e, data, len) {
 fn _encrypted_ipc_kill(e) {
     if (load64(e + 56) == 1) { return 0; }
     store64(e + 56, 1);
-    _ipc_shutdown(load64(e));
+    return _eipc_shutdown(e);
+}
+
+# Wake every thread parked on the socket and fail its later I/O, without
+# releasing the number. Safe with no other lock held: see the fd lock above.
+fn _eipc_shutdown(e) {
+    mutex_lock(e + 72);
+    _ipc_shutdown(load64(e));           # -1 once released: does nothing
+    mutex_unlock(e + 72);
     return 0;
 }
 
@@ -703,18 +723,25 @@ fn encrypted_ipc_payload_free(r) {
     return 0;
 }
 
+# Close the connection: wake whatever other threads have parked on it, wipe the
+# key, release the descriptor. Safe to call twice, and from two threads at once.
+#
+# A send in progress gets _EIPC_CLOSE_GRACE_NS to finish; a thread still in a
+# send or a receive after that gets Err. So this never waits on the peer.
 fn encrypted_ipc_close(e) {
     if (e == 0) { return 0; }
     var mtx = load64(e + 24);
     var rmtx = load64(e + 64);
-    mutex_lock(mtx);
+    # First, so that no further send starts.
     store64(e + 56, 1);
-    # ⚠ Shut down BEFORE taking the recv mutex. encrypted_ipc_recv holds that
-    # mutex across a blocking read(2); locking it first meant closing a handle
-    # whose reader waited on a silent peer — the usual way to unblock that
-    # reader — blocked forever while holding the send mutex. shutdown makes the
-    # parked read return, and the reader releases the lock.
-    _ipc_shutdown(load64(e));
+    # ⚠ Shut down BEFORE waiting for either mutex. encrypted_ipc_recv holds its
+    # own across a blocking read(2), and encrypted_ipc_send across a write(2)
+    # and, on first use, across the read of the peer's hello. Closing is the
+    # usual way to end those, so waiting for them first waited forever: for a
+    # parked reader until 2.8.1, for a parked sender until 2.13.4.
+    var sending = mutex_timedlock(mtx, time_now_ns() + _EIPC_CLOSE_GRACE_NS) == 0;
+    _eipc_shutdown(e);
+    if (sending) { mutex_lock(mtx); }
     mutex_lock(rmtx);
     # ⚠ No early return on `closed`: _encrypted_ipc_kill sets it but leaves the
     # key and the fd, and returning here left the PSK copy in cleartext on the
@@ -727,9 +754,11 @@ fn encrypted_ipc_close(e) {
         fl_free(blk);
         store64(e + 8, 0);
     }
+    mutex_lock(e + 72);
     var fd = load64(e);
-    if (fd >= 0) { ipc_close(fd); }
     store64(e, -1);
+    if (fd >= 0) { ipc_close(fd); }
+    mutex_unlock(e + 72);
     mutex_unlock(rmtx);
     mutex_unlock(mtx);
     return 0;
