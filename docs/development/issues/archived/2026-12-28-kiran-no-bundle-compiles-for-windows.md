@@ -13,6 +13,8 @@ this value" and "wake one / wake all", in place of the six futex calls, with `Wa
 sites already re-check their condition in a loop, as their agnos branches show, so a wake-up too many is harmless. The wait has to compare 4 bytes, as the
 futex does: `queue` keeps its count of waiters in the other half of the same word. (2) For `ipc`, a Windows branch that answers with an error, since the stdlib
 has no Unix sockets there; `fleet` needs only `queue`. (3) The expanded suite on Windows without its IPC tests, and the core bundle in the wine job.
+**Correction, 2026-12-29:** option 2 was done in 2.13.3 after all. The expanded suite has no IPC tests and passes whole. The tests that need Unix
+sockets are in the backends suite, and the Redis, PostgreSQL and WebSocket code needed work this list left out. CHANGELOG [2.13.3] has the whole of it.
 **Filed:** 2026-12-28, by kiran (its [port plan](https://github.com/MacCracken/kiran/blob/main/docs/development/kiran-port-plan.md), row L7). Measured at
 majra **2.13.1** (latest tag, worktree clean) with cyrius **6.7.24**; Windows programs were run under Wine.
 **Kind:** a request, not a regression. `docs/development/state.md` says "Windows is not a majra target".

@@ -7,6 +7,7 @@ ships, **delete it**; do not convert it into a changelog entry.
 
 Every item below was re-checked against the 2.13.1 tree on 2026-12-24: still
 open in the code. None waits on cyrius 6.7.24 or on the sigil it folds (3.14.9).
+2.13.4 was added on 2026-12-29 and measured against the 2.13.3 tree.
 
 ## The road to 3.0.0
 
@@ -17,6 +18,7 @@ longer waits for one to fire.
 
 | Release | Ships | Kind |
 |---|---|---|
+| **2.13.4** | `encrypted_ipc_close` while another thread is sending | PATCH |
 | last 2.13.x | P(-1) hardening pass | PATCH |
 | **2.14.0** | WebSocket pub/sub bridge | MINOR |
 | last 2.14.x | P(-1) hardening pass | PATCH |
@@ -36,7 +38,26 @@ longer waits for one to fire.
   PATCH. 2.12's shipped as 2.12.4; the later ones get their numbers when their
   line's patches are known.
 - **Other patches do not move the sequence.** Pin bumps, fixes and CI work take
-  the next free 2.N.x on whatever line is current.
+  the next free 2.N.x on whatever line is current. So does a new target for
+  functions that exist, as 2.13.2 and 2.13.3 were: it adds no public API.
+
+---
+
+## 2.13.4 — `encrypted_ipc_close` while another thread is sending
+
+`encrypted_ipc_close` takes the send mutex first. A thread parked in
+`encrypted_ipc_send`, because the peer has stopped reading, holds that mutex
+across the write: so closing the connection, the usual way to end such a write,
+waits for it forever. Found by reading at 2.13.3 and measured on Linux at 2.13.2
+and 2.13.3: a sender of 1 MB frames to a peer that never
+reads, and a close that had not returned after 3 seconds.
+The receiving side had the same defect until 2.8.1.
+
+**Scope**: shut the socket down before taking the send mutex. The hard part is
+the descriptor: read without the mutex, it may be one that a second closer has
+just released, and another thread's new file by then. Needs a test with a parked
+sender (`test_ipc_shutdown_wakes_both` has the shape) and one with two closers.
+**Pinned**: 2.13.4, a fix with no API change.
 
 ---
 

@@ -25,52 +25,24 @@ var RESP_MAX_DEPTH = 8;
 
 # --- RESP Protocol ---
 
-# sendto(2)'s number, or 0 where there is no MSG_NOSIGNAL send path.
-# Spelled per arch. Through cyrius 6.6.4 it had to be — sendto had no ESYSXLAT
-# row (quirk #9), so the x86_64 44 ran as fstatfs on aarch64; 6.6.5 added a
-# `sendto 44→206` row, and the per-arch form is kept because it is correct
-# under both toolchains (see `_IPC_SYS_SENDTO` in `src/ipc.cyr`). The peers
-# declare no SYS_SENDTO. macOS has no MSG_NOSIGNAL; agnos and Windows have no
-# BSD sockets.
-fn _resp_sendto_nr() {
-    #ifdef CYRIUS_TARGET_LINUX
-    #ifdef CYRIUS_ARCH_X86
-    return 44;
-    #endif
-    #ifdef CYRIUS_ARCH_AARCH64
-    return 206;
-    #endif
-    #endif
-    return 0;
-}
-
 # Write exactly `len` bytes. Returns 0, or -1 if any write failed — a short
 # write used to count as success, which desynchronises the command stream: the
 # server parses a truncated command and every later reply is misattributed.
 #
-# ⚠ Sent with MSG_NOSIGNAL (0x4000). A bare write(2) to a connection the peer
-# (or an idle-timeout load balancer) has reset raises SIGPIPE, whose default
-# action kills the whole consumer process. A non-socket fd gets ENOTSOCK (-88)
-# and falls back to write(2). EINTR (-4) retries.
+# ⚠ Never a bare write(2): to a connection the peer (or an idle-timeout load
+# balancer) has reset, that raises SIGPIPE, whose default action kills the whole
+# consumer process. sock_send_all sends with MSG_NOSIGNAL, loops over short
+# writes and retries EINTR.
 fn _resp_write_full(fd, buf, len) {
-    var total = 0;
-    var nr = _resp_sendto_nr();
-    while (total < len) {
-        var w = 0;
-        if (nr != 0) {
-            w = syscall(nr, fd, buf + total, len - total, 0x4000, 0, 0);
-            if (w == -88) {
-                nr = 0;
-                w = syscall(SYS_WRITE, fd, buf + total, len - total);
-            }
-        } else {
-            w = syscall(SYS_WRITE, fd, buf + total, len - total);
-        }
-        if (w == -4) { w = 0; }
-        elif (w <= 0) { return -1; }
-        total = total + w;
-    }
+    if (sock_send_all(fd, buf, len) < 0) { return -1; }
     return 0;
+}
+
+# One read from the socket: the count, 0 when the peer closed, or -errno.
+fn _resp_recv(fd, buf, len) {
+    var t, n = sock_recv(fd, buf, len);
+    if (is_err_result(t)) { return 0 - n; }
+    return n;
 }
 
 # Send a RESP command array: `argc` C strings at av[0..argc). Returns 0 on
@@ -153,7 +125,7 @@ fn _resp_read_line(fd) {
     var lbuf[4096];
     var pos = 0;
     while (pos < 4088) {
-        var n = syscall(SYS_READ, fd, &lbuf + pos, 1);
+        var n = _resp_recv(fd, &lbuf + pos, 1);
         if (n == -4) { continue; }
         if (n <= 0) { ret2(0, 0); }
         if (pos > 0 && load8(&lbuf + pos - 1) == 13 && load8(&lbuf + pos) == 10) {
@@ -235,7 +207,7 @@ fn _resp_read_reply(rc) {
 fn _resp_poison(rc) {
     if (rc == 0) { return 0; }
     var fd = load64(rc);
-    if (fd >= 0) { syscall(SYS_CLOSE, fd); }
+    if (fd >= 0) { sock_close(fd); }
     store64(rc, -1);
     return 0;
 }
@@ -305,7 +277,7 @@ fn _resp_read_reply_d(rc, depth) {
         if (buf == 0) { _resp_poison(rc); return 0; }
         var total = 0;
         while (total < blen + 2) {
-            var n = syscall(SYS_READ, fd, buf + total, blen + 2 - total);
+            var n = _resp_recv(fd, buf + total, blen + 2 - total);
             if (n == -4) { n = 0; }
             elif (n <= 0) { fl_free(buf); _resp_poison(rc); return 0; }
             total = total + n;
@@ -441,15 +413,13 @@ fn redis_connect(host, port) {
         addr = majra_parse_ipv4(host);
         if (addr < 0) { return 0; }
     }
-    # `_SYS_SOCKET` / `_SYS_CONNECT` are src/ipc.cyr's target-neutral names for
-    # 41 / 42 (ESYSXLAT rows on aarch64) — not the peers' `SYS_SOCKET`, which the
-    # agnos and Windows peers do not declare and this file has no guard for.
-    var fd = syscall(_SYS_SOCKET, AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { return 0; }
-    var sa = sockaddr_in(addr, port);
-    var ret = syscall(_SYS_CONNECT, fd, sa, 16);
-    if (ret < 0) {
-        syscall(SYS_CLOSE, fd);
+    # Every socket call here is lib/net.cyr's, never a raw number: 41 and 42 are
+    # Linux's, and mean something else on agnos and nothing on Windows.
+    var ft, fd = tcp_socket();
+    if (is_err_result(ft)) { return 0; }
+    var ct, ce = sock_connect(fd, addr, port);
+    if (is_err_result(ct)) {
+        sock_close(fd);
         return 0;
     }
     var rc = fl_alloc(16);
@@ -477,7 +447,7 @@ fn redis_set_prefix(rc, prefix) {
 fn redis_close(rc) {
     if (rc == 0) { return 0; }
     var fd = load64(rc);
-    if (fd >= 0) { syscall(SYS_CLOSE, fd); }
+    if (fd >= 0) { sock_close(fd); }
     store64(rc, -1);
     fl_free(rc);
     return 0;

@@ -98,9 +98,8 @@ modules = [
     "src/dag.cyr",
 ]
 
-# The bundle that also builds and runs on Windows: the relay without queue, barrier
-# and dag (futex) or ipc (Unix sockets). A module joins only if `--win` builds it
-# with nothing undefined; tests/relay-targets.sh holds it to that.
+# The small one: the relay and what it stands on, nothing else. Its suite prints the
+# same on x86_64, aarch64 and Windows; tests/relay-targets.sh holds it to that.
 [lib.relay]
 modules = [
     "src/error.cyr",

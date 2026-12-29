@@ -411,11 +411,7 @@ fn _dag_batch_worker(job) {
     var pending = load64(job + 40);
     # Only the decrement that reaches 0 wakes: the coordinator waits for 0, and
     # FUTEX_WAIT's value check covers any decrement that races its park.
-    if (atomic_fetch_add(pending, -1) == 1) {
-        #ifndef CYRIUS_TARGET_AGNOS
-        syscall(SYS_FUTEX, pending, FUTEX_WAKE, 0x7fffffff, 0, 0, 0);
-        #endif
-    }
+    if (atomic_fetch_add(pending, -1) == 1) { _majra_wake_all(pending); }
     return 0;
 }
 
@@ -528,14 +524,8 @@ fn workflow_execute(def, executor_fn, input) {
                 # kernel see a mismatch and return rather than park.
                 var left = load64(pending);
                 while (left != 0) {
-                    # agnos: detached bodies ran inline at spawn, so this is
-                    # never reached there; yield rather than futex regardless.
-                    #ifdef CYRIUS_TARGET_AGNOS
-                    sys_sched_yield();
-                    #endif
-                    #ifndef CYRIUS_TARGET_AGNOS
-                    syscall(SYS_FUTEX, pending, FUTEX_WAIT, left, 0, 0, 0);
-                    #endif
+                    # agnos never gets here: its detached bodies ran inline.
+                    _majra_wait(pending, left);
                     left = load64(pending);
                 }
                 base = base + n;

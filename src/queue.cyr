@@ -228,13 +228,10 @@ fn cpq_enqueue(cpq, item) {
     store64(cpq + 16, (waiters << 32) | ((w + 1) & 4294967295));
     mutex_unlock(mtx);
     counter_inc(load64(cpq + 24));
-    # ⚠ Wake only when someone registered. This used to issue FUTEX_WAKE on
-    # every enqueue, and nothing on the ManagedQueue path ever waits here, so
-    # every mq_enqueue paid a syscall that woke nobody.
-    # agnos: no futex — the cooperative dequeue-waiter spin-yields, so wake is a no-op.
-    #ifndef CYRIUS_TARGET_AGNOS
-    if (waiters != 0) { syscall(SYS_FUTEX, cpq + 16, FUTEX_WAKE, 1, 0, 0, 0); }
-    #endif
+    # ⚠ Wake only when someone registered. This used to issue a wake on every
+    # enqueue, and nothing on the ManagedQueue path ever waits here, so every
+    # mq_enqueue paid a syscall that woke nobody.
+    if (waiters != 0) { _majra_wake_one(cpq + 16); }
 }
 
 fn cpq_dequeue(cpq) {
@@ -270,14 +267,8 @@ fn cpq_dequeue_wait(cpq) {
         store64(cpq + 16, w + 4294967296);
         parked = 1;
         mutex_unlock(mtx);
-        # Wait for enqueue notification. agnos: no futex_wait — yield to the
-        # cooperative scheduler and re-check (spin-yield replaces the park).
-        #ifdef CYRIUS_TARGET_AGNOS
-        sys_sched_yield();
-        #endif
-        #ifndef CYRIUS_TARGET_AGNOS
-        syscall(SYS_FUTEX, cpq + 16, FUTEX_WAIT, w & 4294967295, 0, 0, 0);
-        #endif
+        # Wait for enqueue notification.
+        _majra_wait(cpq + 16, w);
     }
 }
 

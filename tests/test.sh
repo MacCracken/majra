@@ -1,5 +1,5 @@
 #!/bin/sh
-# majra test runner — the four offline suites, the relay bundle, then the benches.
+# majra test runner — the four offline suites, the relay bundle, Windows, then the benches.
 # Usage: sh tests/test.sh   (after `cyrius lib sync --full && cyrius deps`)
 # --no-deps as in CI: a build that re-resolves deps perturbs ./lib/'s include order.
 
@@ -37,15 +37,21 @@ sh tests/relay-targets.sh $TARGETS
 RELAY=$?
 
 echo ""
+echo "--- windows ---"
+WINDOWS=0
+if command -v wine > /dev/null; then sh tests/windows.sh; WINDOWS=$?; else echo "not run (no wine)"; fi
+
+echo ""
 echo "=== Results ==="
 [ $CORE -eq 0 ] && echo "  core:        PASS" || echo "  core:        FAIL ($CORE)"
 [ $EXPANDED -eq 0 ] && echo "  expanded:    PASS" || echo "  expanded:    FAIL ($EXPANDED)"
 [ $BACKEND -eq 0 ] && echo "  backend:     PASS" || echo "  backend:     FAIL ($BACKEND)"
 [ $PATRA -eq 0 ] && echo "  patra-queue: PASS" || echo "  patra-queue: FAIL ($PATRA)"
 [ $RELAY -eq 0 ] && echo "  relay:       PASS ($TARGETS)" || echo "  relay:       FAIL ($RELAY)"
+[ $WINDOWS -eq 0 ] && echo "  windows:     PASS (or not run: see above)" || echo "  windows:     FAIL ($WINDOWS)"
 
 echo ""
 echo "--- benchmarks ---"
 cyrius bench benches/bench_all.bcyr
 
-[ $CORE -eq 0 ] && [ $EXPANDED -eq 0 ] && [ $BACKEND -eq 0 ] && [ $PATRA -eq 0 ] && [ $RELAY -eq 0 ]
+[ $CORE -eq 0 ] && [ $EXPANDED -eq 0 ] && [ $BACKEND -eq 0 ] && [ $PATRA -eq 0 ] && [ $RELAY -eq 0 ] && [ $WINDOWS -eq 0 ]

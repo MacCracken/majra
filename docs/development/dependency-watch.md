@@ -1,6 +1,6 @@
 # Dependency Watch
 
-majra (2.13.2) has **zero declared git dependencies.** Everything it consumes —
+majra (2.13.3) has **zero declared git dependencies.** Everything it consumes —
 sigil included — arrives in the version-pinned stdlib snapshot that
 `cyrius lib sync --full` copies into `./lib/`, so the cyrius pin in
 `cyrius.cyml [package].cyrius` is the single knob that moves any dep version.
@@ -29,7 +29,7 @@ rule, stated once here:
 | `majra-signed`        | ✓             | ✓     |       | Adds Ed25519-signed envelopes |
 | `majra-admin`         | ✓             | ✓ †   |       | Adds HTTP admin endpoint (uses `lib/sandhi.cyr` from stdlib — http_server surface folded into sandhi at the M6 stdlib fold-in) |
 | `majra-backends`      | ✓             | ✓     | ✓     | Everything: signed + admin + network backends + patra_queue |
-| `majra-relay`         | ✓             |       |       | The relay and the five modules under it; the only one for Windows |
+| `majra-relay`         | ✓             |       |       | The relay and the five modules under it |
 
 † transitively: `src/admin.cyr` calls no sigil symbol, but `sandhi` needs
 `lib/tls.cyr`, whose default (non-libssl) backend `lib/tls_native.cyr`
@@ -55,7 +55,7 @@ includes bring in `tls` → `tls_native` → `sigil` → `sys`.
 | `vec.cyr`        | Dynamic i64 array (vec_new, vec_push, vec_get) | all |
 | `str.cyr`        | Fat string type (str_from, str_len, str_eq, str_builder) | all |
 | `hashmap.cyr`    | Hash table — `map_new()` for cstr keys, `map_new_str()` for Str-struct keys | all |
-| `syscalls.cyr`   | Linux syscall wrappers (auto-dispatched x86_64/aarch64 via per-arch peer files). The peers are the **only** place a syscall number may be spelled, bar the routed networking numbers (and the per-arch sendto) that `src/ipc.cyr` keeps target-neutral — see the aarch64 `ESYSXLAT` bullet under Upgrade considerations (2.7.3) | all |
+| `syscalls.cyr`   | Linux syscall wrappers (auto-dispatched x86_64/aarch64 via per-arch peer files). The peers are the **only** place a syscall number may be spelled, bar the routed networking numbers (and the per-arch sendto) that `src/ipc.cyr` keeps target-neutral for its Unix sockets, and the PE backend's numbers that `src/ipc.cyr` and `src/counter.cyr` name for Windows — see the aarch64 `ESYSXLAT` bullet under Upgrade considerations (2.7.3) | all |
 | `tls.cyr`        | TLS (`tls_connect_alloc_in`, `tls_read`, `tls_write`, `tls_close`, …) — called by `src/postgres_backend.cyr` since 2.13.0 for `pg_connect_tls`, and by `sandhi`, which includes it itself since 1.10.8 (cyrius 6.6.19). Its default non-libssl backend `lib/tls_native.cyr` `include`s `lib/sigil.cyr`, which is how the `admin` unit comes to compile sigil (see the matrix footnote) | admin, backends |
 | `slice.cyr`      | First-class 16-byte slice helpers (`_slice_idx_get_W`) — toolchain-internal; provided by `cyrius lib sync --full` (a bare sync omits it — cyrius-quirks.md #7). No majra entry point or sidecar names it since agnosys left the graph (sigil 3.8.1); sigil and sandhi include it themselves | signed, admin, backends (via sigil / sandhi) |
 | `ct.cyr`         | Constant-time compare (`ct_eq_bytes`, `ct_eq_bytes_lens`, `ct_select`) — sigil 3.x retired its bundled `ct_eq` and relies on this | signed, backends; admin transitively (via sigil) |
@@ -67,7 +67,7 @@ includes bring in `tls` → `tls_native` → `sigil` → `sys`.
 | `thread.cyr`     | Threads (clone), mutexes (futex), MPSC channels | all |
 | `assert.cyr`     | Test assertions (assert, assert_eq, assert_summary) | tests only |
 | `bench.cyr`      | Benchmarking (bench_new, bench_batch_start/stop, bench_report) | benches only |
-| `net.cyr`        | TCP/UDP sockets | backends, admin |
+| `net.cyr`        | TCP/UDP sockets. Since 2.13.3 every socket call of the Redis, PostgreSQL and WebSocket modules is one of its functions (`tcp_socket`, `sock_connect`, `sock_send_all`, `sock_recv`, `sock_close`), where they issued raw Linux numbers | backends, admin |
 | `io.cyr`         | File I/O, stdin/stdout | backends, admin, tests; signed transitively (sigil's `file_*` paths) |
 | `fs.cyr`         | File system ops (`tests/test_patra_queue.tcyr` includes it; no bundle reaches it) | tests only |
 | `sandhi.cyr`     | HTTP server primitives — `HTTP_*` codes plus the `sandhi_server_*` server API (`sandhi_server_get_path`, `_send_status`, `_send_response`, `_path_only`, `_get_param`, `_run`). Renamed from the pre-6.x `http_*` namespace in the cyrius 6.x reorg. | admin, backends |

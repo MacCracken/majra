@@ -97,59 +97,26 @@ fn _pg_read_i32(buf, offset) {
 fn _pg_read_full(fd, buf, want) {
     var total = 0;
     while (total < want) {
-        var r = syscall(SYS_READ, fd, buf + total, want - total);
-        # EINTR (-4) retries; see the note in src/ws.cyr's _ws_read_full.
-        if (r == -4) { r = 0; }
-        elif (r <= 0) { return -1; }
+        var t, r = sock_recv(fd, buf + total, want - total);
+        # EINTR (4) retries; see the note in src/ws.cyr's _ws_read_full.
+        if (is_err_result(t)) {
+            if (r != 4) { return -1; }
+            r = 0;
+        } elif (r == 0) { return -1; }
         total = total + r;
     }
     return total;
 }
 
-# sendto(2)'s number, or 0 where there is no MSG_NOSIGNAL send path.
-# Spelled per arch. Through cyrius 6.6.4 it had to be — sendto had no ESYSXLAT
-# row (quirk #9), so the x86_64 44 ran as fstatfs on aarch64; 6.6.5 added a
-# `sendto 44→206` row, and the per-arch form is kept because it is correct
-# under both toolchains (see `_IPC_SYS_SENDTO` in `src/ipc.cyr`). The peers
-# declare no SYS_SENDTO. macOS has no MSG_NOSIGNAL; agnos and Windows have no
-# BSD sockets.
-fn _pg_sendto_nr() {
-    #ifdef CYRIUS_TARGET_LINUX
-    #ifdef CYRIUS_ARCH_X86
-    return 44;
-    #endif
-    #ifdef CYRIUS_ARCH_AARCH64
-    return 206;
-    #endif
-    #endif
-    return 0;
-}
-
 # Write exactly `len` bytes, looping over short writes.
 #
-# ⚠ Sent with MSG_NOSIGNAL (0x4000). A bare write(2) to a connection the server
-# has reset (failover, pg_terminate_backend, an idle-timeout load balancer)
-# raises SIGPIPE, whose default action kills the consumer process. A non-socket
-# fd gets ENOTSOCK (-88) and falls back to write(2).
+# ⚠ Never a bare write(2): to a connection the server has reset (failover,
+# pg_terminate_backend, an idle-timeout load balancer), that raises SIGPIPE,
+# whose default action kills the consumer process. sock_send_all sends with
+# MSG_NOSIGNAL and retries EINTR.
 fn _pg_write_full(fd, buf, len) {
-    var total = 0;
-    var nr = _pg_sendto_nr();
-    while (total < len) {
-        var w = 0;
-        if (nr != 0) {
-            w = syscall(nr, fd, buf + total, len - total, 0x4000, 0, 0);
-            if (w == -88) {
-                nr = 0;
-                w = syscall(SYS_WRITE, fd, buf + total, len - total);
-            }
-        } else {
-            w = syscall(SYS_WRITE, fd, buf + total, len - total);
-        }
-        if (w == -4) { w = 0; }
-        elif (w <= 0) { return -1; }
-        total = total + w;
-    }
-    return total;
+    if (sock_send_all(fd, buf, len) < 0) { return -1; }
+    return len;
 }
 
 # --- Transport (2.13.0) ---
@@ -239,7 +206,7 @@ fn _pg_close_transport(conn) {
     var tls = load64(conn + 16);
     if (tls != 0) { tls_close(tls); }
     var fd = load64(conn);
-    if (fd >= 0) { syscall(SYS_CLOSE, fd); }
+    if (fd >= 0) { sock_close(fd); }
     _pg_tls_arena_give(load64(conn + 24));
     store64(conn, -1);
     store64(conn + 8, 0);
@@ -957,17 +924,16 @@ fn _pg_connect_impl(host, port, user, database, password, use_tls, server_name, 
         addr = majra_parse_ipv4(host);
         if (addr < 0) { return 0; }
     }
-    # `_SYS_SOCKET` / `_SYS_CONNECT`: see the note in src/redis_backend.cyr.
-    var fd = syscall(_SYS_SOCKET, AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { return 0; }
-    var sa = sockaddr_in(addr, port);
-    if (syscall(_SYS_CONNECT, fd, sa, 16) < 0) {
-        syscall(SYS_CLOSE, fd);
+    var ft, fd = tcp_socket();
+    if (is_err_result(ft)) { return 0; }
+    var ct, ce = sock_connect(fd, addr, port);
+    if (is_err_result(ct)) {
+        sock_close(fd);
         return 0;
     }
     var conn = fl_alloc(32);
     if (conn == 0) {
-        syscall(SYS_CLOSE, fd);
+        sock_close(fd);
         return 0;
     }
     store64(conn, fd);

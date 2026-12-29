@@ -60,9 +60,9 @@ Before opening a PR, run `cyrius audit` and `cyrius deny src/main.cyr`; both mus
    the `include` in `src/main.cyr` — single-pass forward-reference resolution
    depends on it. Add it to `[lib.signed]` / `[lib.admin]` / `[lib.backends]`
    too if those profiles should carry it. CI's manifest-completeness gate
-   fails otherwise. `[lib.relay]` is the bundle for Windows: a module joins it
-   only if it runs there, with its tests in `tests/test_relay_bundle.tcyr`
-   (`sh tests/relay-targets.sh` checks both).
+   fails otherwise. `[lib.relay]` is the small bundle: only what the relay
+   uses. Every bundle has to run on Windows, so check the module there too
+   (`sh tests/windows.sh`, which needs wine).
 6. Regenerate all five bundles and commit `dist/`:
    `cyrius distlib && cyrius distlib signed && cyrius distlib admin && cyrius distlib backends && cyrius distlib relay`
    CI's distribution-freshness gate fails on a non-empty `git diff dist/`.

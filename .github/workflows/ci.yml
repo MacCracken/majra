@@ -325,7 +325,7 @@ jobs:
           done
 
   windows-wine:
-    name: Relay bundle on Windows (wine)
+    name: Windows (wine)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -356,10 +356,15 @@ jobs:
           cyrius deps
 
       - name: Relay bundle under wine, looped
-        # The only bundle that promises Windows: queue, barrier and dag wait on
-        # a futex, ipc on a Unix socket. Its output must be the x86_64 one,
-        # byte for byte.
+        # Its output must be the x86_64 one, byte for byte.
         run: LOOPS=25 sh tests/relay-targets.sh windows
+
+      - name: Every suite, fuzz harness and example under wine
+        # Also: no bundle uses a name Windows lacks, and no build warns. The
+        # suites loop, since a single green run hides a threading defect.
+        # Wine is not Windows: `sh tests/windows.sh <ssh-host>` runs the same
+        # programs on a real machine, by hand, before a release.
+        run: LOOPS=10 sh tests/windows.sh
 
   live-tests:
     name: Live Integration Tests

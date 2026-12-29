@@ -54,6 +54,100 @@ include "src/postgres_backend.cyr"
 include "src/admin.cyr"
 
 # =============================================================================
+# Sockets for the tests, the same on every target
+# =============================================================================
+
+# A listening loopback TCP socket on an ephemeral port: (fd, port) via ret2.
+fn _listen_any() {
+    var ft, fd = tcp_socket();
+    var bt, bv = sock_bind(fd, INADDR_LOOPBACK(), 0);
+    var lt, lv = sock_listen(fd, 8);
+    if (is_err_result(ft) || is_err_result(bt) || is_err_result(lt)) { ret2(0 - 1, 0); }
+    var sa[16];
+    var sl[8];
+    store64(&sl, 16);
+    sys_getsockname(fd, &sa, &sl);
+    var port = (load8(&sa + 2) << 8) | load8(&sa + 3);
+    ret2(fd, port);
+}
+
+# Accept one client: its fd, or -1.
+fn _tb_accept(lf) {
+    var t, c = sock_accept(lf);
+    if (is_err_result(t)) { return 0 - 1; }
+    return c;
+}
+
+# A connected stream pair, two 32-bit descriptors at `sv`: 0, or a negative.
+# Windows has no socketpair, so there it is a loopback TCP connection.
+fn _tb_socketpair(sv) {
+    #ifdef CYRIUS_TARGET_WIN
+    var lf = _listen_any();
+    var port = rethi();
+    var t, a = tcp_socket();
+    var ct, cv = sock_connect(a, INADDR_LOOPBACK(), port);
+    var b = _tb_accept(lf);
+    sock_close(lf);
+    if (is_err_result(t) || is_err_result(ct) || b < 0) { return 0 - 1; }
+    sock_set_nodelay(a, 1);
+    sock_set_nodelay(b, 1);
+    store32(sv, a);
+    store32(sv + 4, b);
+    return 0;
+    #else
+    return sys_socketpair(1, 1, 0, sv);
+    #endif
+}
+
+# Close `fd` so that the other end's next write fails. A Unix pair does that by
+# itself. Over TCP the first write after an orderly close still succeeds, so
+# there the close is a reset (SO_LINGER {1, 0}), given time to arrive.
+fn _tb_close_hard(fd) {
+    #ifdef CYRIUS_TARGET_WIN
+    var lg[8];
+    store64(&lg, 1);
+    _net_os_setopt(fd, 0xFFFF, 0x80, &lg, 4);       # SOL_SOCKET, SO_LINGER
+    sock_close(fd);
+    sleep_ms(20);
+    #else
+    sock_close(fd);
+    #endif
+    return 0;
+}
+
+# 1 while `fd` still names an open socket.
+fn _tb_fd_open(fd) {
+    #ifdef CYRIUS_TARGET_WIN
+    var sa[16];
+    var sl[8];
+    store64(&sl, 16);
+    return sys_getsockname(fd, &sa, &sl) == 0;
+    #else
+    return sys_fcntl(fd, 1, 0) >= 0;                # F_GETFD
+    #endif
+}
+
+# Read up to `len` bytes: the count, 0 at the end of the stream, or -errno.
+fn _tb_read(fd, buf, len) {
+    var t, n = sock_recv(fd, buf, len);
+    if (is_err_result(t)) { return 0 - n; }
+    return n;
+}
+
+# What is queued on `fd` now, up to `cap` bytes: the count, or <= 0. TCP may
+# deliver a moment after the send, so Windows waits up to 200 ms.
+fn _tb_read_now(fd, buf, cap) {
+    #ifdef CYRIUS_TARGET_WIN
+    sock_set_recv_timeout(fd, 0, 200000);
+    var n = _tb_read(fd, buf, cap);
+    sock_set_recv_timeout(fd, 10, 0);
+    return n;
+    #else
+    return sys_recvfrom(fd, buf, cap, 0x40, 0, 0);  # MSG_DONTWAIT
+    #endif
+}
+
+# =============================================================================
 # Tests
 # =============================================================================
 
@@ -619,19 +713,19 @@ var _fa_resp[512];      # global: 4096 bytes
 # Send `req` (len bytes) through majra_admin_handler; the response lands in
 # _fa_resp, NUL-terminated. Returns the response length.
 fn _fa_roundtrip_n(admin, req, n) {
-    sys_socketpair(1, 1, 0, &_fa_sv);
+    _tb_socketpair(&_fa_sv);
     var a = load32(&_fa_sv);
     var b = load32(&_fa_sv + 4);
     majra_admin_handler(admin, a, req, n);
-    syscall(SYS_CLOSE, a);
+    sock_close(a);
     var got = 0;
     var r = 1;
     while (r > 0 && got < 4000) {
-        r = syscall(SYS_READ, b, &_fa_resp + got, 4000 - got);
+        r = _tb_read(b, &_fa_resp + got, 4000 - got);
         if (r > 0) { got = got + r; }
     }
     store8(&_fa_resp + got, 0);
-    syscall(SYS_CLOSE, b);
+    sock_close(b);
     return got;
 }
 
@@ -705,6 +799,50 @@ fn test_admin_handler() {
     println("  admin_handler: ok");
 }
 
+var _as_port = 0;
+
+fn _as_server(admin) {
+    majra_admin_serve(admin, "127.0.0.1", _as_port);
+    return 0;
+}
+
+# The endpoint itself, over TCP: the tests above call the handler. The server
+# thread runs until the suite exits.
+fn test_admin_serve_over_tcp() {
+    # A port that was free a moment ago.
+    var lf = _listen_any();
+    _as_port = rethi();
+    sock_close(lf);
+    thread_create_detached(&_as_server, majra_admin_new(0, 0));
+
+    var up = 0;
+    var c = 0 - 1;
+    var i = 0;
+    while (i < 200 && up == 0) {
+        var t, fd = tcp_socket();
+        var ct, cv = sock_connect(fd, INADDR_LOOPBACK(), _as_port);
+        if (is_err_result(ct)) { sock_close(fd); sleep_ms(25); } else { up = 1; c = fd; }
+        i = i + 1;
+    }
+    assert_eq(up, 1, "admin serve: the endpoint listens");
+    if (up == 0) { return 0; }
+    sock_set_recv_timeout(c, 10, 0);
+    var req = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    sock_send_all(c, req, strlen(req));
+    var got = 0;
+    var r = 1;
+    while (r > 0 && got < 4000) {
+        r = _tb_read(c, &_fa_resp + got, 4000 - got);
+        if (r > 0) { got = got + r; }
+    }
+    store8(&_fa_resp + got, 0);
+    sock_close(c);
+    assert_eq(_fa_has("HTTP/1.1 200"), 1, "admin serve: /health answers 200");
+    assert_eq(_fa_has("ok"), 1, "admin serve: with its body");
+    println("  admin_serve_over_tcp: ok");
+    return 0;
+}
+
 # 2.8.1: DNS-rebinding gate. Only IP literals and "localhost" pass as Host.
 fn test_admin_host_gate() {
     var cfg = heartbeat_config_default();
@@ -759,7 +897,7 @@ fn test_ws_framing() {
     # These assertions used to run against fd = -1, where every path returns
     # -1 and removing the guards would not have failed the test.
     var sv[8];
-    sys_socketpair(1, 1, 0, &sv);
+    _tb_socketpair(&sv);
     var wa = load32(&sv);
     var wb = load32(&sv + 4);
 
@@ -770,8 +908,8 @@ fn test_ws_framing() {
     assert_eq(majra_ws_send_text(wa, "hi", 2), 0, "a short text frame SUCCEEDS on a live fd");
     assert_eq(majra_ws_send_text(wa, "x", -1), -1, "send_text refuses negative len");
 
-    syscall(SYS_CLOSE, wa);
-    syscall(SYS_CLOSE, wb);
+    sock_close(wa);
+    sock_close(wb);
 
     println("  ws_framing: ok");
 }
@@ -841,8 +979,8 @@ fn test_ws_frame_bytes() {
     assert(f8 != 0, "close -> 88 00");
     if (f8 != 0) { fl_free(f8); }
 
-    syscall(SYS_CLOSE, wa);
-    syscall(SYS_CLOSE, wb);
+    sock_close(wa);
+    sock_close(wb);
     println("  ws_frame_bytes: ok");
 }
 
@@ -852,13 +990,16 @@ fn test_ws_frame_bytes() {
 fn test_ws_sigpipe() {
     var a = _tb_pair();
     var b = rethi();
-    syscall(SYS_CLOSE, b);
+    _tb_close_hard(b);
     assert_eq(ws_send_close(a), -1, "close frame to a reset peer returns -1 (no SIGPIPE)");
     assert_eq(majra_ws_send_text(a, "hi", 2), -1, "text frame to a reset peer returns -1");
     assert_eq(ws_send_pong(a, "x", 1), -1, "pong to a reset peer returns -1");
-    syscall(SYS_CLOSE, a);
+    sock_close(a);
 
     # A non-socket fd gets ENOTSOCK and must fall back to write(2).
+    #ifdef CYRIUS_TARGET_WIN
+    assert_skip("ws: writing to a pipe (Windows has no sys_pipe)");
+    #else
     var fds[8];
     memset(&fds, 0, 8);
     sys_pipe(&fds);
@@ -868,6 +1009,7 @@ fn test_ws_sigpipe() {
     assert_eq(memeq(&got, "abc", 3), 1, "pipe bytes");
     syscall(SYS_CLOSE, load32(&fds));
     syscall(SYS_CLOSE, load32(&fds + 4));
+    #endif
     println("  ws_sigpipe: ok");
 }
 
@@ -882,10 +1024,10 @@ fn _ws_hs(req, reqlen) {
     var b = rethi();
     _ws_write_full(b, req, reqlen);
     var rc = _ws_accept_upgrade(a);
-    _hs_resp_len = sys_recvfrom(b, &_hs_resp, 4000, 0x40, 0, 0);
+    _hs_resp_len = _tb_read_now(b, &_hs_resp, 4000);
     if (_hs_resp_len > 0) { store8(&_hs_resp + _hs_resp_len, 0); }
-    syscall(SYS_CLOSE, a);
-    syscall(SYS_CLOSE, b);
+    sock_close(a);
+    sock_close(b);
     return rc;
 }
 
@@ -1079,33 +1221,33 @@ fn test_ws_recv_frame() {
     memset(&f + 3, 0, 5);
     _ws_write_full(b, &f, 8);
     assert_eq(majra_ws_recv_frame(a), 0, "unmasked client frame refused");
-    syscall(SYS_CLOSE, a); syscall(SYS_CLOSE, b);
+    sock_close(a); sock_close(b);
 
     a = _tb_pair(); b = rethi();
     store8(&f, 0xC1); store8(&f + 1, 0x80);
     memset(&f + 2, 0, 4);
     _ws_write_full(b, &f, 6);
     assert_eq(majra_ws_recv_frame(a), 0, "RSV1 refused");
-    syscall(SYS_CLOSE, a); syscall(SYS_CLOSE, b);
+    sock_close(a); sock_close(b);
 
     a = _tb_pair(); b = rethi();
     store8(&f, 0x83); store8(&f + 1, 0x80);
     _ws_write_full(b, &f, 6);
     assert_eq(majra_ws_recv_frame(a), 0, "reserved opcode 3 refused");
-    syscall(SYS_CLOSE, a); syscall(SYS_CLOSE, b);
+    sock_close(a); sock_close(b);
 
     a = _tb_pair(); b = rethi();
     store8(&f, 0x89); store8(&f + 1, 0xFE); store8(&f + 2, 0); store8(&f + 3, 126);
     _ws_write_full(b, &f, 4);
     assert_eq(majra_ws_recv_frame(a), 0, "126-byte ping refused (control > 125)");
-    syscall(SYS_CLOSE, a); syscall(SYS_CLOSE, b);
+    sock_close(a); sock_close(b);
 
     a = _tb_pair(); b = rethi();
     store8(&f, 0x09); store8(&f + 1, 0x80);
     memset(&f + 2, 0, 4);
     _ws_write_full(b, &f, 6);
     assert_eq(majra_ws_recv_frame(a), 0, "FIN=0 ping refused (fragmented control)");
-    syscall(SYS_CLOSE, a); syscall(SYS_CLOSE, b);
+    sock_close(a); sock_close(b);
 
     a = _tb_pair(); b = rethi();
     store8(&f, 0x82); store8(&f + 1, 0xFF);
@@ -1113,7 +1255,7 @@ fn test_ws_recv_frame() {
     store8(&f + 6, 0); store8(&f + 7, 0); store8(&f + 8, 0); store8(&f + 9, 5);
     _ws_write_full(b, &f, 10);
     assert_eq(majra_ws_recv_frame(a), 0, "127-form with a top-32 bit set refused");
-    syscall(SYS_CLOSE, a); syscall(SYS_CLOSE, b);
+    sock_close(a); sock_close(b);
 
     a = _tb_pair(); b = rethi();
     var m = fl_alloc(208);
@@ -1142,7 +1284,7 @@ fn test_ws_recv_frame() {
         ws_frame_free(fr);
     }
     fl_free(big);
-    syscall(SYS_CLOSE, a); syscall(SYS_CLOSE, b);
+    sock_close(a); sock_close(b);
     println("  ws_recv_frame: ok");
 }
 
@@ -1161,9 +1303,9 @@ fn test_ipc() {
     assert(okp != 0, "sockaddr_un accepts a normal path");
     assert_eq(_sockaddr_un_len("/tmp/x"), 9, "sockaddr_un_len = 2 + len + NUL");
 
-    # socketpair(AF_UNIX, SOCK_STREAM, 0, sv) — a real connected pair.
+    # A real connected pair.
     var sv[8];
-    var rc = sys_socketpair(1, 1, 0, &sv);
+    var rc = _tb_socketpair(&sv);
     assert_eq(rc, 0, "socketpair created");
     var a = load32(&sv);
     var b = load32(&sv + 4);
@@ -1190,9 +1332,12 @@ fn test_ipc() {
     assert_eq(is_err_result(ipc_send_frame(a, "x", IPC_MAX_FRAME + 1)), 1, "ipc send refuses > 1 MiB");
     assert_eq(is_err_result(ipc_send_frame(a, "x", -1)), 1, "ipc send refuses negative len");
 
-    syscall(SYS_CLOSE, a);
-    syscall(SYS_CLOSE, b);
+    sock_close(a);
+    sock_close(b);
 
+    #ifdef CYRIUS_TARGET_WIN
+    _tb_no_unix_sockets();
+    #else
     # 2.6.10 regression: ipc_bind must leave the ON-DISK socket owner-only.
     #
     # 2.6.9 called fchmod AFTER bind, which only touches the sockfs inode —
@@ -1213,6 +1358,7 @@ fn test_ipc() {
     assert_eq(mode, 384, "bound socket is 0600, not umask-derived");
     ipc_close(br_v);
     xunlink("/tmp/majra_ipc_mode_test.sock");
+    #endif
 
     # An over-long or empty path must fail rather than truncate or bind
     # into the abstract namespace.
@@ -1225,23 +1371,37 @@ fn test_ipc() {
     println("  ipc: ok");
 }
 
-# A connected AF_UNIX stream pair, (a, b) via ret2.
+#ifdef CYRIUS_TARGET_WIN
+# Where there are no Unix sockets the three calls that need them answer an error
+# (2.13.3) and touch nothing: the path below names a file that must survive.
+fn _tb_no_unix_sockets() {
+    var path = test_scratch("majra_tb_no_unix_sockets");
+    var fd = sys_open(path, 65, 420);
+    assert(fd >= 0, "a file at the socket path");
+    syscall(SYS_CLOSE, fd);
+    var bt, bv = ipc_bind(path);
+    assert_eq(err_code_of(bt, bv), MAJRA_ERR_IPC, "ipc_bind answers MAJRA_ERR_IPC on Windows");
+    var ct, cv = ipc_connect(path);
+    assert_eq(err_code_of(ct, cv), MAJRA_ERR_IPC, "so does ipc_connect");
+    var at, av = ipc_accept(0);
+    assert_eq(err_code_of(at, av), MAJRA_ERR_IPC, "and ipc_accept");
+    assert_eq(sys_unlink(path), 0, "the file is still there");
+    return 0;
+}
+#endif
+
+# A connected stream pair (see _tb_socketpair), (a, b) via ret2.
 #
 # Both ends get a 10 s SO_RCVTIMEO, so a regression that leaves a test reading
 # a frame that was never sent fails that read (Err / 0) instead of hanging the
 # suite. Every read these tests expect to succeed has its bytes queued already.
 fn _tb_pair() {
     var sv[8];
-    sys_socketpair(1, 1, 0, &sv);
+    _tb_socketpair(&sv);
     var a = load32(&sv);
     var b = load32(&sv + 4);
-    #ifdef CYRIUS_TARGET_LINUX
-    var tv[16];
-    memset(&tv, 0, 16);
-    store64(&tv, 10);
-    sys_setsockopt(a, 1, 20, &tv, 16);      # SOL_SOCKET, SO_RCVTIMEO
-    sys_setsockopt(b, 1, 20, &tv, 16);
-    #endif
+    sock_set_recv_timeout(a, 10, 0);
+    sock_set_recv_timeout(b, 10, 0);
     ret2(a, b);
 }
 
@@ -1250,7 +1410,7 @@ fn _tb_pair() {
 # Those tests are guarded by the watchdog instead.
 fn _tb_pair_raw() {
     var sv[8];
-    sys_socketpair(1, 1, 0, &sv);
+    _tb_socketpair(&sv);
     ret2(load32(&sv), load32(&sv + 4));
 }
 
@@ -1260,12 +1420,15 @@ fn _tb_pair_raw() {
 fn test_ipc_sigpipe() {
     var a = _tb_pair();
     var b = rethi();
-    syscall(SYS_CLOSE, b);
+    _tb_close_hard(b);
     var t, v = ipc_send_frame(a, "hello", 5);
     assert_eq(is_err_result(t), 1, "ipc send to a closed peer is Err, not SIGPIPE");
-    syscall(SYS_CLOSE, a);
+    sock_close(a);
 
     # A non-socket fd (ENOTSOCK) must fall back to write(2).
+    #ifdef CYRIUS_TARGET_WIN
+    assert_skip("ipc: a frame through a pipe (Windows has no sys_pipe)");
+    #else
     var pf[8];
     memset(&pf, 0, 8);
     sys_pipe(&pf);
@@ -1285,9 +1448,11 @@ fn test_ipc_sigpipe() {
     }
     syscall(SYS_CLOSE, pr);
     syscall(SYS_CLOSE, pw);
+    #endif
     println("  ipc_sigpipe: ok");
 }
 
+#ifndef CYRIUS_TARGET_WIN
 # lstat in the peer's arity — agnos paths carry their length. lib/io.cyr has
 # `xunlink` / `xstat` for the other two and no lstat twin.
 fn _tb_lstat(path, buf) {
@@ -1375,6 +1540,7 @@ fn test_ipc_bind_safety() {
     xunlink(path);
     println("  ipc_bind_safety: ok");
 }
+#endif
 
 # ipc_recv_frame's error codes: callers branch on them.
 fn test_ipc_recv_errors() {
@@ -1382,29 +1548,29 @@ fn test_ipc_recv_errors() {
     var b = rethi();
     var hdr[4];
     store8(&hdr, 0); store8(&hdr + 1, 32); store8(&hdr + 2, 0); store8(&hdr + 3, 0);
-    syscall(SYS_WRITE, a, &hdr, 4);
+    sock_send_all(a, &hdr, 4);
     var t, v = ipc_recv_frame(b);
     assert_eq(err_code_of(t, v), MAJRA_ERR_IPC_FRAME_TOO_LARGE, "2 MiB header is FRAME_TOO_LARGE");
-    syscall(SYS_CLOSE, a);
-    syscall(SYS_CLOSE, b);
+    sock_close(a);
+    sock_close(b);
 
     var a2 = _tb_pair();
     var b2 = rethi();
     store8(&hdr, 0); store8(&hdr + 1, 0); store8(&hdr + 2, 0); store8(&hdr + 3, 10);
-    syscall(SYS_WRITE, a2, &hdr, 4);
-    syscall(SYS_WRITE, a2, "abc", 3);
-    syscall(SYS_CLOSE, a2);
+    sock_send_all(a2, &hdr, 4);
+    sock_send_all(a2, "abc", 3);
+    sock_close(a2);
     var t2, v2 = ipc_recv_frame(b2);
     assert_eq(is_err_result(t2), 1, "body truncated by EOF is Err");
     assert_eq(err_code_of(t2, v2), MAJRA_ERR_IPC, "a truncated body is not reported as a clean close");
-    syscall(SYS_CLOSE, b2);
+    sock_close(b2);
 
     var a3 = _tb_pair();
     var b3 = rethi();
-    syscall(SYS_CLOSE, a3);
+    sock_close(a3);
     var t3, v3 = ipc_recv_frame(b3);
     assert_eq(err_code_of(t3, v3), MAJRA_ERR_IPC_CONN_CLOSED, "EOF before any byte is CONN_CLOSED");
-    syscall(SYS_CLOSE, b3);
+    sock_close(b3);
 
     xunlink("/tmp/majra_tb_nonexistent.sock");
     assert_eq(is_err_result(ipc_connect("/tmp/majra_tb_nonexistent.sock")), 1, "ipc_connect to a missing path is Err");
@@ -1542,8 +1708,8 @@ fn test_eipc_nonce_salt() {
     ipc_frame_free(f2_v);
     encrypted_ipc_close(h1);
     encrypted_ipc_close(h2);
-    syscall(SYS_CLOSE, b1);
-    syscall(SYS_CLOSE, b2);
+    sock_close(b1);
+    sock_close(b2);
     encrypted_ipc_free(h1);
     encrypted_ipc_free(h2);
     println("  eipc_nonce_salt: ok");
@@ -1653,6 +1819,10 @@ fn test_eipc_roundtrip() {
     encrypted_ipc_close(ini);
     # The surviving end sees EOF, and a send into the dead socket is Err, not SIGPIPE.
     assert_eq(is_err_result(encrypted_ipc_recv(rsp)), 1, "peer recv after the other end closed is Err");
+    #ifdef CYRIUS_TARGET_WIN
+    encrypted_ipc_send(rsp, "late", 4);     # over TCP this one draws the reset
+    sleep_ms(20);
+    #endif
     assert_eq(is_err_result(encrypted_ipc_send(rsp, "late", 4)), 1, "send to a closed peer is Err, not SIGPIPE");
     encrypted_ipc_close(rsp);
     encrypted_ipc_free(ini);
@@ -1691,7 +1861,7 @@ fn test_eipc_volume_limit() {
     assert_eq(encrypted_ipc_needs_rekey(h), 0, "rekey clears needs_rekey");
     encrypted_ipc_close(h);
     encrypted_ipc_free(h);
-    syscall(SYS_CLOSE, b);
+    sock_close(b);
     println("  eipc_volume_limit: ok");
 }
 
@@ -1718,7 +1888,7 @@ fn test_eipc_same_role_kill() {
     assert_eq(streq(err_name(MAJRA_ERR_IPC_ROLE), "ipc_role"), 1, "the role code has a name");
     assert_eq(load64(same + 56), 1, "same-role frame KILLS the handle");
     assert_eq(load64(same), b, "kill keeps the fd number (shutdown, not close)");
-    assert(sys_fcntl(b, 1, 0) >= 0, "the descriptor is still open after the kill");
+    assert(_tb_fd_open(b), "the descriptor is still open after the kill");
     assert_eq(is_err_result(encrypted_ipc_send(same, "y", 1)), 1, "send after the kill is Err");
     assert_eq(is_err_result(encrypted_ipc_recv(same)), 1, "recv after the kill is Err");
     assert(load64(same + 8) != 0, "the kill leaves the key for close to wipe");
@@ -1746,28 +1916,28 @@ fn test_eipc_oversize_kill() {
     _tb_eipc_hs(a, ENCRYPTED_IPC_INITIATOR);
     var hdr[4];
     memset(&hdr, 255, 4);
-    syscall(SYS_WRITE, a, &hdr, 4);
+    sock_send_all(a, &hdr, 4);
     var t, v = encrypted_ipc_recv(ov);
     assert_eq(is_err_result(t), 1, "oversized frame header is Err");
     assert_eq(err_code_of(t, v), MAJRA_ERR_IPC_FRAME_TOO_LARGE, "reported as FRAME_TOO_LARGE");
     assert_eq(load64(ov + 56), 1, "oversized header poisons the handle");
     assert_eq(load64(ov), b, "fd number kept (shutdown, not close)");
-    assert(sys_fcntl(b, 1, 0) >= 0, "the descriptor is still open");
+    assert(_tb_fd_open(b), "the descriptor is still open");
     assert_eq(is_err_result(encrypted_ipc_send(ov, "x", 1)), 1, "send after the kill is Err");
-    assert_eq(syscall(SYS_READ, a, &hdr, 4), 0, "the peer observes the shutdown as EOF");
+    assert_eq(_tb_read(a, &hdr, 4), 0, "the peer observes the shutdown as EOF");
 
     encrypted_ipc_close(ov);
     assert_eq(load64(ov + 8), 0, "close after the oversize kill wipes and frees the key");
     assert_eq(load64(ov), -1, "close after the oversize kill releases the fd");
     encrypted_ipc_close(ov);
-    syscall(SYS_CLOSE, a);
+    sock_close(a);
     encrypted_ipc_free(ov);
     println("  eipc_oversize_kill: ok");
 }
 
-# Everything readable right now (MSG_DONTWAIT), or 0.
+# Everything readable right now, or 0.
 fn _tb_drain(fd, buf, cap) {
-    var n = sys_recvfrom(fd, buf, cap, 0x40, 0, 0);
+    var n = _tb_read_now(fd, buf, cap);
     if (n < 0) { return 0; }
     return n;
 }
@@ -1783,28 +1953,28 @@ fn test_redis_resp() {
     redis_set_prefix(rc, "pfx:");
     var buf = fl_alloc(8192);
 
-    syscall(SYS_WRITE, a, "+OK\r\n", 5);
+    sock_send_all(a, "+OK\r\n", 5);
     resp_reply_free(redis_setex(rc, "k", "v", 30));
     var n = _tb_drain(a, buf, 8192);
     var want = "*5\r\n$3\r\nSET\r\n$5\r\npfx:k\r\n$1\r\nv\r\n$2\r\nEX\r\n$2\r\n30\r\n";
     assert_eq(n, strlen(want), "setex frame length");
     assert_eq(memeq(buf, want, strlen(want)), 1, "setex frame bytes");
 
-    syscall(SYS_WRITE, a, ":0\r\n", 4);
+    sock_send_all(a, ":0\r\n", 4);
     assert_eq(redis_eval(rc, "return 0", 1, "rk", "a1", "a2", "a3"), 0, "eval integer reply");
     n = _tb_drain(a, buf, 8192);
     var want2 = "*7\r\n$4\r\nEVAL\r\n$8\r\nreturn 0\r\n$1\r\n1\r\n$6\r\npfx:rk\r\n$2\r\na1\r\n$2\r\na2\r\n$2\r\na3\r\n";
     assert_eq(n, strlen(want2), "eval frame length");
     assert_eq(memeq(buf, want2, strlen(want2)), 1, "eval frame bytes (prefix on the key only)");
 
-    syscall(SYS_WRITE, a, ":1\r\n", 4);
+    sock_send_all(a, ":1\r\n", 4);
     assert_eq(redis_expire(rc, "k", 60), 1, "expire integer reply");
     n = _tb_drain(a, buf, 8192);
     var want3 = "*3\r\n$6\r\nEXPIRE\r\n$5\r\npfx:k\r\n$2\r\n60\r\n";
     assert_eq(n, strlen(want3), "expire frame length");
     assert_eq(memeq(buf, want3, strlen(want3)), 1, "expire frame bytes");
 
-    syscall(SYS_WRITE, a, ":1\r\n", 4);
+    sock_send_all(a, ":1\r\n", 4);
     assert_eq(redis_zadd(rc, "z", "m", -7), 1, "zadd integer reply");
     n = _tb_drain(a, buf, 8192);
     var want4 = "*4\r\n$4\r\nZADD\r\n$5\r\npfx:z\r\n$2\r\n-7\r\n$1\r\nm\r\n";
@@ -1812,14 +1982,14 @@ fn test_redis_resp() {
     assert_eq(memeq(buf, want4, strlen(want4)), 1, "zadd frame bytes (negative score)");
 
     redis_set_prefix(rc, "");
-    syscall(SYS_WRITE, a, "+PONG\r\n", 7);
+    sock_send_all(a, "+PONG\r\n", 7);
     resp_reply_free(redis_ping(rc));
     n = _tb_drain(a, buf, 8192);
     assert_eq(n, 14, "ping frame length");
     assert_eq(memeq(buf, "*1\r\n$4\r\nPING\r\n", 14), 1, "ping frame bytes");
     assert_eq(redis_is_alive(rc), 1, "alive after the frame checks");
-    syscall(SYS_CLOSE, a);
-    syscall(SYS_CLOSE, b);
+    sock_close(a);
+    sock_close(b);
     fl_free(buf);
     println("  redis_resp: ok");
 }
@@ -1841,7 +2011,7 @@ fn test_resp_reply_free() {
     var a = _tb_pair();
     var b = rethi();
     var rc = _mk_conn(b);
-    syscall(SYS_WRITE, a, "+OK\r\n", 5);
+    sock_send_all(a, "+OK\r\n", 5);
     var r = _resp_read_reply(rc);
     assert(r != 0, "+OK parsed");
     if (r == 0) { return 0; }
@@ -1856,7 +2026,7 @@ fn test_resp_reply_free() {
     fl_free(x2);
     fl_free(x1);
 
-    syscall(SYS_WRITE, a, "-ERR bad\r\n", 10);
+    sock_send_all(a, "-ERR bad\r\n", 10);
     var e = _resp_read_reply(rc);
     assert(e != 0, "-ERR parsed");
     if (e == 0) { return 0; }
@@ -1872,7 +2042,7 @@ fn test_resp_reply_free() {
     assert_eq(redis_is_alive(rc), 1, "alive after simple replies");
 
     # A bulk reply is a C string too.
-    syscall(SYS_WRITE, a, "$5\r\nhello\r\n", 11);
+    sock_send_all(a, "$5\r\nhello\r\n", 11);
     var bs = _resp_read_reply(rc);
     assert(bs != 0, "bulk parsed");
     if (bs != 0) {
@@ -1880,21 +2050,21 @@ fn test_resp_reply_free() {
         assert_eq(_tb_cstr_is(bs, "hello"), 1, "bulk reply is NUL-terminated");
         resp_reply_free(bs);
     }
-    syscall(SYS_WRITE, a, ":-42\r\n", 6);
+    sock_send_all(a, ":-42\r\n", 6);
     assert_eq(_resp_read_reply(rc), -42, "negative integer reply");
 
     # A bulk body not followed by CRLF: the length lied, the stream is offset.
-    syscall(SYS_WRITE, a, "$2\r\nhiXY", 8);
+    sock_send_all(a, "$2\r\nhiXY", 8);
     assert_eq(_resp_read_reply(rc), 0, "bulk without its CRLF is refused");
     assert_eq(redis_is_alive(rc), 0, "a lying bulk length poisons the connection");
-    syscall(SYS_CLOSE, a);
+    sock_close(a);
 
     # An array truncated by EOF is a failure, not a zero-padded vec.
     var a2 = _tb_pair();
     var b2 = rethi();
     var rc2 = _mk_conn(b2);
-    syscall(SYS_WRITE, a2, "*3\r\n:5\r\n", 8);
-    syscall(SYS_CLOSE, a2);
+    sock_send_all(a2, "*3\r\n:5\r\n", 8);
+    sock_close(a2);
     assert_eq(_resp_read_reply(rc2), 0, "truncated array returns 0, not [5,0,0]");
     assert_eq(redis_is_alive(rc2), 0, "a truncated array poisons the connection");
     println("  resp_reply_free: ok");
@@ -1911,24 +2081,24 @@ fn test_redis_no_bump_growth() {
     var buf = fl_alloc(8192);
     var i = 0;
     while (i < 4) {
-        syscall(SYS_WRITE, a, "+OK\r\n", 5); resp_reply_free(redis_set(rc, "k", "v"));
-        syscall(SYS_WRITE, a, ":1\r\n", 4); redis_del(rc, "k");
-        syscall(SYS_WRITE, a, "$5\r\nhello\r\n", 11); resp_reply_free(redis_get(rc, "k"));
-        syscall(SYS_WRITE, a, ":1\r\n", 4); redis_zadd(rc, "z", "m", -7);
-        syscall(SYS_WRITE, a, "+PONG\r\n", 7); resp_reply_free(redis_ping(rc));
-        syscall(SYS_WRITE, a, "+OK\r\n", 5); resp_reply_free(redis_setex(rc, "k", "v", 9));
+        sock_send_all(a, "+OK\r\n", 5); resp_reply_free(redis_set(rc, "k", "v"));
+        sock_send_all(a, ":1\r\n", 4); redis_del(rc, "k");
+        sock_send_all(a, "$5\r\nhello\r\n", 11); resp_reply_free(redis_get(rc, "k"));
+        sock_send_all(a, ":1\r\n", 4); redis_zadd(rc, "z", "m", -7);
+        sock_send_all(a, "+PONG\r\n", 7); resp_reply_free(redis_ping(rc));
+        sock_send_all(a, "+OK\r\n", 5); resp_reply_free(redis_setex(rc, "k", "v", 9));
         _tb_drain(a, buf, 8192);
         i = i + 1;
     }
     var before = alloc_used();
     i = 0;
     while (i < 500) {
-        syscall(SYS_WRITE, a, "+OK\r\n", 5); resp_reply_free(redis_set(rc, "k", "v"));
-        syscall(SYS_WRITE, a, ":1\r\n", 4); redis_del(rc, "k");
-        syscall(SYS_WRITE, a, "$5\r\nhello\r\n", 11); resp_reply_free(redis_get(rc, "k"));
-        syscall(SYS_WRITE, a, ":1\r\n", 4); redis_zadd(rc, "z", "m", -7);
-        syscall(SYS_WRITE, a, "+PONG\r\n", 7); resp_reply_free(redis_ping(rc));
-        syscall(SYS_WRITE, a, "+OK\r\n", 5); resp_reply_free(redis_setex(rc, "k", "v", 9));
+        sock_send_all(a, "+OK\r\n", 5); resp_reply_free(redis_set(rc, "k", "v"));
+        sock_send_all(a, ":1\r\n", 4); redis_del(rc, "k");
+        sock_send_all(a, "$5\r\nhello\r\n", 11); resp_reply_free(redis_get(rc, "k"));
+        sock_send_all(a, ":1\r\n", 4); redis_zadd(rc, "z", "m", -7);
+        sock_send_all(a, "+PONG\r\n", 7); resp_reply_free(redis_ping(rc));
+        sock_send_all(a, "+OK\r\n", 5); resp_reply_free(redis_setex(rc, "k", "v", 9));
         _tb_drain(a, buf, 8192);
         i = i + 1;
     }
@@ -1937,7 +2107,7 @@ fn test_redis_no_bump_growth() {
 
     # 2.8.1: a dead peer. The send used to be a bare write(2) (SIGPIPE kills the
     # process) whose failure was ignored before a blocking read.
-    syscall(SYS_CLOSE, a);
+    sock_close(a);
     assert_eq(redis_set(rc, "k", "v"), 0, "a command on a closed peer returns 0, no SIGPIPE");
     assert_eq(redis_is_alive(rc), 0, "the failed send poisons the connection");
     assert_eq(redis_get(rc, "k"), 0, "a dead handle fails fast");
@@ -2120,13 +2290,13 @@ fn _mk_conn(fd) {
 # Returns the conn so the caller can inspect liveness; reply via ret2.
 fn _resp_parse(bytes, len) {
     var sv[8];
-    sys_socketpair(1, 1, 0, &sv);
+    _tb_socketpair(&sv);
     var a = load32(&sv);
     var b = load32(&sv + 4);
-    syscall(SYS_WRITE, a, bytes, len);
+    sock_send_all(a, bytes, len);
     var rc = _mk_conn(b);
     var reply = _resp_read_reply(rc);
-    syscall(SYS_CLOSE, a);
+    sock_close(a);
     ret2(rc, reply);
 }
 
@@ -2146,7 +2316,7 @@ fn _tb_resp_live(bytes, len, want) {
     var c = _resp_parse(bytes, len);
     var r = rethi();
     if (redis_is_alive(c) != 1) { return 0; }
-    syscall(SYS_CLOSE, load64(c));
+    sock_close(load64(c));
     return r == want;
 }
 
@@ -2266,7 +2436,7 @@ fn _pgmsg(fd, t, body, blen) {
     store8(m, t);
     _pg_write_be32(m, 1, 4 + blen);
     if (blen > 0) { memcpy(m + 5, body, blen); }
-    syscall(SYS_WRITE, fd, m, 5 + blen);
+    sock_send_all(fd, m, 5 + blen);
     fl_free(m);
     return 0;
 }
@@ -2361,7 +2531,7 @@ fn test_pg_query_offline() {
     assert_eq(vec_len(rows), 0, "a poisoned conn fails fast");
     pg_close(conn);
     pg_close(conn);
-    syscall(SYS_CLOSE, a);
+    sock_close(a);
 
     # A message over PG_MAX_MSG: framing is lost, so poisoned.
     var a2 = _tb_pair();
@@ -2370,17 +2540,17 @@ fn test_pg_query_offline() {
     var hdr[8];
     store8(&hdr, 68);
     _pg_write_be32(&hdr, 1, 0x10000000);
-    syscall(SYS_WRITE, a2, &hdr, 5);
+    sock_send_all(a2, &hdr, 5);
     rows = pg_query(c2, "SELECT big");
     assert_eq(vec_len(rows), 0, "an oversized message yields no rows");
     assert_eq(load64(c2), -1, "an oversized message poisons the conn");
-    syscall(SYS_CLOSE, a2);
+    sock_close(a2);
 
     # Peer gone: no SIGPIPE, poisoned, and every later call is safe.
     var a3 = _tb_pair();
     var b3 = rethi();
     var c3 = _mk_pg(b3);
-    syscall(SYS_CLOSE, a3);
+    sock_close(a3);
     rows = pg_query(c3, "SELECT 1");
     assert_eq(vec_len(rows), 0, "a dead peer yields no rows, no SIGPIPE");
     assert_eq(load64(c3), -1, "a dead peer poisons the conn");
@@ -2437,6 +2607,61 @@ fn _pr_recv_worker(arg) {
     return 0;
 }
 
+var _sd_fd = 0;
+var _sd_done = 0;
+var _sd_err = 0;
+
+fn _sd_reader(arg) {
+    var t, v = ipc_recv_frame(_sd_fd);
+    _sd_err = is_err_result(t);
+    _sd_done = 1;
+    return 0;
+}
+
+# Sends until the peer, which never reads, has taken all it can hold.
+fn _sd_writer(arg) {
+    var buf = fl_alloc(IPC_MAX_FRAME);
+    memset(buf, 0, IPC_MAX_FRAME);
+    var i = 0;
+    while (i < 64 && _sd_err == 0) {
+        var t, v = ipc_send_frame(_sd_fd, buf, IPC_MAX_FRAME);
+        _sd_err = is_err_result(t);
+        i = i + 1;
+    }
+    fl_free(buf);
+    _sd_done = 1;
+    return 0;
+}
+
+# 2.13.3: _ipc_shutdown has to wake a thread parked in a read AND one parked in
+# a write, and leave the descriptor number taken. On Windows shutdown alone does
+# neither. Everything that ends an encrypted connection rests on this.
+fn test_ipc_shutdown_wakes_both() {
+    var w = 0;
+    while (w < 2) {
+        var a = _tb_pair_raw();
+        var b = rethi();
+        _sd_fd = a;
+        _sd_done = 0;
+        _sd_err = 0;
+        _tb_wd_arm();
+        var th = 0;
+        if (w == 0) { th = thread_create(&_sd_reader, 0); } else { th = thread_create(&_sd_writer, 0); }
+        sleep_ms(300);
+        assert_eq(_sd_done, 0, "the thread is parked in the socket call");
+        _ipc_shutdown(a);
+        thread_join(th);
+        _tb_wd_disarm();
+        assert_eq(_sd_err, 1, "shutdown wakes it, with Err");
+        assert(_tb_fd_open(a), "and the descriptor number is still taken");
+        assert_eq(is_err_result(ipc_send_frame(a, "x", 1)), 1, "a later send fails at once");
+        sock_close(a);
+        sock_close(b);
+        w = w + 1;
+    }
+    println("  ipc_shutdown_wakes_both: ok");
+}
+
 # 2.8.1: close took the recv mutex, which a reader parked on a silent peer holds
 # across read(2) — so closing the handle (the usual way to unblock that reader)
 # deadlocked. close now shuts the socket down first.
@@ -2460,7 +2685,7 @@ fn test_eipc_parked_close() {
     assert_eq(is_err_result(_pr_t), 1, "the parked reader gets Err");
     assert_eq(load64(e + 8), 0, "key wiped and freed");
     assert_eq(load64(e), -1, "fd released");
-    syscall(SYS_CLOSE, a);
+    sock_close(a);
     encrypted_ipc_free(e);
     println("  eipc_parked_close: ok");
 }
@@ -2522,8 +2747,8 @@ fn _resp_thr(arg) {
     while (round < 60) {
         var i = 0;
         while (i < 50) {
-            if (arg == 1) { syscall(SYS_WRITE, a, "+AAAAAAAAAAAA\r\n", 15); }
-            else { syscall(SYS_WRITE, a, ":123456789012\r\n", 15); }
+            if (arg == 1) { sock_send_all(a, "+AAAAAAAAAAAA\r\n", 15); }
+            else { sock_send_all(a, ":123456789012\r\n", 15); }
             i = i + 1;
         }
         i = 0;
@@ -2541,7 +2766,7 @@ fn _resp_thr(arg) {
         round = round + 1;
     }
     if (ok == 0) { _resp_thr_fail = _resp_thr_fail + 1; }
-    syscall(SYS_CLOSE, a);
+    sock_close(a);
     return 0;
 }
 
@@ -2562,23 +2787,10 @@ var _srv_listen = 0;
 var _srv_ok = 0;
 var _bh_port = 0;
 
-# A listening loopback TCP socket on an ephemeral port: (fd, port) via ret2.
-fn _listen_any() {
-    var fd = syscall(_SYS_SOCKET, AF_INET, SOCK_STREAM, 0);
-    syscall(_SYS_BIND, fd, sockaddr_in(INADDR_LOOPBACK(), 0), 16);
-    syscall(_SYS_LISTEN, fd, 8);
-    var sa[16];
-    var sl[8];
-    store64(&sl, 16);
-    sys_getsockname(fd, &sa, &sl);
-    var port = (load8(&sa + 2) << 8) | load8(&sa + 3);
-    ret2(fd, port);
-}
-
 # Accept one client, check its startup packet and cleartext password, then
 # authenticate it: AuthCleartextPassword, AuthOK, ReadyForQuery.
 fn _fake_pg_srv(arg) {
-    var c = syscall(_SYS_ACCEPT, _srv_listen, 0, 0);
+    var c = _tb_accept(_srv_listen);
     var buf = fl_alloc(4096);
     var ok = 1;
     if (_pg_read_full(c, buf, 4) != 4) { ok = 0; }
@@ -2591,7 +2803,7 @@ fn _fake_pg_srv(arg) {
     if (memeq(buf + 28, "db1", 4) == 0) { ok = 0; }
     var r[16];
     store8(&r, 82); _pg_write_be32(&r, 1, 8); _pg_write_be32(&r, 5, 3);
-    syscall(SYS_WRITE, c, &r, 9);
+    sock_send_all(c, &r, 9);
     _pg_read_full(c, buf, 5);
     var plen = _pg_read_be32(buf, 1);
     if (plen < 4 || plen > 4000) { plen = 4; ok = 0; }
@@ -2599,9 +2811,9 @@ fn _fake_pg_srv(arg) {
     if (load8(buf) != 112) { ok = 0; }
     if (memeq(buf + 5, "s3cret", 7) == 0) { ok = 0; }
     store8(&r, 82); _pg_write_be32(&r, 1, 8); _pg_write_be32(&r, 5, 0);
-    syscall(SYS_WRITE, c, &r, 9);
+    sock_send_all(c, &r, 9);
     store8(&r, 90); _pg_write_be32(&r, 1, 5); store8(&r + 5, 73);
-    syscall(SYS_WRITE, c, &r, 6);
+    sock_send_all(c, &r, 6);
     _srv_ok = ok;
     fl_free(buf);
     return 0;
@@ -2639,10 +2851,10 @@ fn test_pg_connect() {
         pg_close(conn);
         assert_eq(load64(conn), -1, "pg_close marks the handle closed");
     }
-    syscall(SYS_CLOSE, lf);
+    sock_close(lf);
     # Closing the black-hole listener resets its queued connection, so the
     # stalled thread's read fails and it exits.
-    syscall(SYS_CLOSE, bh);
+    sock_close(bh);
     println("  pg_connect: ok");
 }
 
@@ -2657,16 +2869,16 @@ fn test_pg_connect_startup_cap() {
     _tb_wd_arm();
     assert_eq(pg_connect("127.0.0.1", port, u, "db", "pw"), 0, "an oversized startup packet is refused");
     _tb_wd_disarm();
-    var c = syscall(_SYS_ACCEPT, bh, 0, 0);
+    var c = _tb_accept(bh);
     var buf = fl_alloc(64);
     assert(c >= 0, "the refused client's connection was queued");
     if (c >= 0) {
-        assert(sys_recvfrom(c, buf, 64, 0x40, 0, 0) <= 0, "and it sent nothing before closing");
-        syscall(SYS_CLOSE, c);
+        assert(_tb_read_now(c, buf, 64) <= 0, "and it sent nothing before closing");
+        sock_close(c);
     }
     fl_free(buf);
     fl_free(u);
-    syscall(SYS_CLOSE, bh);
+    sock_close(bh);
     println("  pg_connect_startup_cap: ok");
 }
 
@@ -2807,7 +3019,7 @@ fn _fs_msg(c, t, buf, cap) {
 }
 
 fn _fake_scram_srv(arg) {
-    var c = syscall(_SYS_ACCEPT, _srv_listen, 0, 0);
+    var c = _tb_accept(_srv_listen);
     var t = 0;
     var buf = fl_alloc(8192);
     var go = 1;
@@ -2939,7 +3151,7 @@ fn _fake_scram_srv(arg) {
     }
     if (cnonce != 0) { fl_free(cnonce); }
     if (t != 0) { tls_close(t); }
-    syscall(SYS_CLOSE, c);
+    sock_close(c);
     if (_fs_arena != 0) { reset_via(_fs_arena); }
     fl_free(buf);
     return 0;
@@ -2972,7 +3184,7 @@ fn _fs_case(use_tls, mode, client_pw, server_name, ca_file) {
         fl_free(conn);
     }
     thread_join(st);
-    syscall(SYS_CLOSE, lf);
+    sock_close(lf);
     _tb_wd_disarm();
     return 0;
 }
@@ -3083,7 +3295,9 @@ fn main() {
     test_envelope_canonical_golden();
     test_ratelimit_stats_projection();
     test_ipc_sigpipe();
+    #ifndef CYRIUS_TARGET_WIN
     test_ipc_bind_safety();
+    #endif
     test_ipc_recv_errors();
     test_eipc_cross_connection_replay();
     test_eipc_nonce_salt();
@@ -3094,6 +3308,7 @@ fn main() {
     test_eipc_oversize_kill();
     test_admin_handler();
     test_admin_host_gate();
+    test_admin_serve_over_tcp();
     test_resp_reply_free();
     test_resp_strict_integers();
     test_redis_no_bump_growth();
@@ -3107,6 +3322,7 @@ fn main() {
     test_ws_recv_frame();
 
     # Threaded — last.
+    test_ipc_shutdown_wakes_both();
     test_eipc_parked_close();
     test_eipc_parked_rekey();
     test_resp_threads();

@@ -83,8 +83,8 @@ jobs:
           echo "majra: $(wc -c < build/majra) bytes"
 
       # No aarch64 / agnos step here: `needs: [ci]` already gated this job
-      # on ci.yml's cross-build gate and its aarch64-qemu run lane, and on
-      # windows-wine for the relay bundle.
+      # on ci.yml's cross-build gate and its aarch64-qemu and windows-wine
+      # run lanes.
 
       - name: Smoke test
         run: |
@@ -95,7 +95,7 @@ jobs:
         # All 5 profile bundles must ship — daimon/AgnosAI/hoosh/sutra/stiva
         # pick one of `dist/majra.cyr`, `dist/majra-signed.cyr`,
         # `dist/majra-admin.cyr`, `dist/majra-backends.cyr` or
-        # `dist/majra-relay.cyr` (kiran, on Windows too) depending
+        # `dist/majra-relay.cyr` (kiran) depending
         # on which surface they need. Tagged release without all five
         # = broken `cyrius deps` for any consumer on a missing profile.
         run: |

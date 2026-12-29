@@ -4334,6 +4334,36 @@ fn test_metrics_wide_hooks_threads() {
     println("  metrics_wide_hooks_threads: ok");
 }
 
+# --- 2.13.3: parking on a word -----------------------------------------------
+
+var _pk_word = 0;
+var _pk_done = 0;
+
+fn _pk_waiter(seen) {
+    _majra_wait(&_pk_word, seen);
+    atomic_store(&_pk_done, 1);
+    return 0;
+}
+
+# _majra_wait compares the low 4 bytes only. cpq keeps its count of waiters in
+# the high half of the word it waits on, so comparing all 8 would never match:
+# the waiter would still get its item, but spin a core until then.
+fn test_majra_wait_compares_the_low_half() {
+    _pk_word = (5 << 32) | 7;
+    _pk_done = 0;
+    var t = thread_create(&_pk_waiter, 7);
+    sleep_ms(200);
+    assert_eq(atomic_load(&_pk_done), 0, "a waiter parks though the high half differs");
+    _majra_wake_one(&_pk_word);
+    thread_join(t);
+    assert_eq(_pk_done, 1, "a wake releases it, the word unchanged");
+
+    _pk_done = 0;
+    _pk_waiter(8);
+    assert_eq(_pk_done, 1, "a word that has moved on is not waited for");
+    println("  majra_wait_compares_the_low_half: ok");
+}
+
 fn main() {
     alloc_init();
     fl_init();
@@ -4358,6 +4388,7 @@ fn main() {
     test_metrics_wide_hooks_get_arguments();
     test_metrics_wide_hooks_threads();
     test_cpq_dequeue_wait_park_and_wake();
+    test_majra_wait_compares_the_low_half();
     test_mq_concurrency_cap_threaded();
 
     # PubSub

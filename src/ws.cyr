@@ -17,11 +17,9 @@
 # Frames are read with server semantics: client frames MUST be masked
 # (§5.1) and control frames MUST be <= 125 bytes and unfragmented (§5.5).
 #
-# SIGPIPE: on Linux every write in this module goes out as send(MSG_NOSIGNAL),
-# so a peer that reset the connection costs a -1 return, not the process. On
-# targets without that path (macOS, agnos, Windows) writes fall back to
-# write(2), and a consumer running its own accept loop there should
-# signal_ignore(SIGPIPE) itself.
+# SIGPIPE: every write in this module is lib/net.cyr's sock_send_all, so a peer
+# that reset the connection costs a -1 return, not the process: MSG_NOSIGNAL on
+# Linux, SO_NOSIGPIPE on macOS (2.13.3); agnos and Windows have no such signal.
 
 # --- SHA-1 Implementation (RFC 3174) ---
 # Required for WebSocket handshake: SHA1(client_key + magic_guid)
@@ -191,63 +189,29 @@ var WS_MAX_CONTROL_PAYLOAD = 125;
 fn _ws_read_full(fd, buf, want) {
     var total = 0;
     while (total < want) {
-        var r = syscall(SYS_READ, fd, buf + total, want - total);
-        # EINTR (-4) is a retry, not a failure. 2.6.9 taught _ipc_read_full
+        var t, r = sock_recv(fd, buf + total, want - total);
+        # EINTR (4) is a retry, not a failure. 2.6.9 taught _ipc_read_full
         # this and left the WebSocket and PostgreSQL helpers treating a signal
         # as a dead connection.
-        if (r == -4) { r = 0; }
-        elif (r <= 0) { return -1; }
+        if (is_err_result(t)) {
+            if (r != 4) { return -1; }
+            r = 0;
+        } elif (r == 0) { return -1; }
         total = total + r;
     }
     return total;
 }
 
-# sendto(2)'s number, or 0 where majra has no MSG_NOSIGNAL send path.
-# Spelled per arch. Through cyrius 6.6.4 it had to be — sendto had no ESYSXLAT
-# row (quirk #9), so the x86_64 44 ran as fstatfs on aarch64; 6.6.5 added a
-# `sendto 44→206` row, and the per-arch form is kept because it is correct
-# under both toolchains (see `_IPC_SYS_SENDTO` in `src/ipc.cyr`). The peers
-# declare no SYS_SENDTO and the stdlib ships no sys_sendto wrapper. macOS has
-# no MSG_NOSIGNAL and no Mach-O row for either number; agnos and Windows have
-# no BSD sockets.
-fn _majra_ws_sendto_nr() {
-    #ifdef CYRIUS_TARGET_LINUX
-    #ifdef CYRIUS_ARCH_X86
-    return 44;
-    #endif
-    #ifdef CYRIUS_ARCH_AARCH64
-    return 206;
-    #endif
-    #endif
-    return 0;
-}
-
 # Write exactly `len` bytes, looping over short writes.
 #
-# ⚠ Sent with MSG_NOSIGNAL (0x4000). A bare write(2) to a socket the peer has
-# reset raises SIGPIPE, whose default action kills the process — so one
-# unauthenticated client doing SO_LINGER{1,0}+close took down every other
-# connection the moment the server answered it (a close frame, a fan-out
-# text). A non-socket fd gets ENOTSOCK (-88) and falls back to write(2).
+# ⚠ Never a bare write(2): to a socket the peer has reset, that raises SIGPIPE,
+# whose default action kills the process — so one unauthenticated client doing
+# SO_LINGER{1,0}+close took down every other connection the moment the server
+# answered it (a close frame, a fan-out text). sock_send_all sends with
+# MSG_NOSIGNAL and retries EINTR.
 fn _ws_write_full(fd, buf, len) {
-    var total = 0;
-    var nr = _majra_ws_sendto_nr();
-    while (total < len) {
-        var w = 0;
-        if (nr != 0) {
-            w = syscall(nr, fd, buf + total, len - total, 0x4000, 0, 0);
-            if (w == -88) {
-                nr = 0;
-                w = syscall(SYS_WRITE, fd, buf + total, len - total);
-            }
-        } else {
-            w = syscall(SYS_WRITE, fd, buf + total, len - total);
-        }
-        if (w == -4) { w = 0; }
-        elif (w <= 0) { return -1; }
-        total = total + w;
-    }
-    return total;
+    if (sock_send_all(fd, buf, len) < 0) { return -1; }
+    return len;
 }
 
 # WebSocket opcodes

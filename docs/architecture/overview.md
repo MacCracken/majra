@@ -6,11 +6,12 @@ is a `.cyr` file included via `include` directives in dependency order.
 ## Module Map
 
 ```
-majra (v2.13.2, ~10,875 lines across 22 modules; state.md's `src/` total of 11,749 lines / 23 files also counts the 874-line src/main.cyr self-test entry)
+majra (v2.13.3, ~10,865 lines across 22 modules; state.md's `src/` total of 11,739 lines / 23 files also counts the 874-line src/main.cyr self-test entry)
 │
 │ ── Core (always included) ────────────────────
 ├── error           Error codes (enum) + result helpers
 ├── counter         Lock-free atomic counter + majra's freelist vec / map helpers
+│                   + parking on a word: futex or WaitOnAddress (2.13.3)
 ├── envelope        Universal message envelope (UUID, routing, payload)
 ├── namespace       Multi-tenant scoping (topic, key, node_id prefixing)
 ├── metrics         22-slot function pointer vtable for observability
@@ -20,7 +21,7 @@ majra (v2.13.2, ~10,875 lines across 22 modules; state.md's `src/` total of 11,7
 ├── pubsub          MQTT wildcard matching + DirectChannel + HashedChannel
 │                   + unsubscribe and per-subscriber lag policy (2.7.0)
 ├── relay           Sequenced dedup relay with broadcast
-├── barrier         N-way barrier (sync + concurrent with futex)
+├── barrier         N-way barrier (sync + concurrent, blocking)
 ├── heartbeat       FSM health tracker + GPU telemetry + fleet stats
 ├── ratelimit       Token bucket + sliding window (fixed-point math)
 │                   TTL sweeps + an LRU key cap (evict_to, 2.12.0)
@@ -62,9 +63,9 @@ Five bundles are produced by `cyrius distlib`. Consumers pick the smallest profi
 | `dist/majra-signed.cyr`   | `[lib.signed]`    | 15 core + `signed_envelope` | **yes** | Cross-node integrity via Ed25519 signatures |
 | `dist/majra-admin.cyr`    | `[lib.admin]`     | 15 core + `admin`  | no  | Operator-facing HTTP observability endpoint |
 | `dist/majra-backends.cyr` | `[lib.backends]`  | 15 core + signed + admin + 4 network modules (ipc_encrypted, ws, redis_backend, postgres_backend) + patra_queue (durable, file-backed) | **yes** | Full cross-process distribution with durability |
-| `dist/majra-relay.cyr`    | `[lib.relay]`     | 6 of the core's: error, counter, envelope, namespace, metrics, relay | no  | The relay alone, and the only bundle for Windows |
+| `dist/majra-relay.cyr`    | `[lib.relay]`     | 6 of the core's: error, counter, envelope, namespace, metrics, relay | no  | The relay alone |
 
-**Targets.** Every bundle builds for Linux x86_64 and aarch64 (both run in CI) and links for agnos. Only the relay bundle builds for Windows, where CI runs it under wine: `queue`, `barrier` and `dag` call Linux's futex directly, `fleet` needs `queue`, and `ipc` needs Unix sockets. `ratelimit`, `heartbeat`, `pubsub` and `transport` compile for Windows as they are, but the relay does not use them and no consumer has asked for them there.
+**Targets.** Every bundle builds for Linux x86_64 and aarch64 (both run in CI) and links for agnos. Every bundle also builds and runs on Windows 8 or later (2.13.3; the relay bundle since 2.13.2): CI runs the suites under wine, and a release runs them on a real machine. What differs by target is in three places. `src/counter.cyr` parks a thread on a futex, on Windows's `WaitOnAddress`, or on agnos by yielding. `src/ipc.cyr` has Unix sockets on Linux and macOS only, and answers `MAJRA_ERR_IPC` elsewhere; its framing uses Winsock's calls on Windows. The Redis, PostgreSQL and WebSocket modules make every socket call through `lib/net.cyr`.
 
 "Needs sigil?" means majra's own code calls into it. Since cyrius 6.6.18 each `.deps` sidecar is computed from what its bundle actually includes rather than mirroring `[deps].stdlib`, so only the signed sidecar names `sigil`; the admin and backends sidecars name `sandhi`, which reaches it (sandhi → tls), and the core sidecar does not name it at all. The per-profile leaf lists are in the README's *Using majra as a dependency*.
 
@@ -72,7 +73,7 @@ Five bundles are produced by `cyrius distlib`. Consumers pick the smallest profi
 
 1. **Zero core dependencies** — `dist/majra.cyr` pulls nothing beyond the Cyrius stdlib. Richer profiles (`signed`, `backends`) reach sigil — first-party, and since 2.6.8 a folded cyrius stdlib module rather than a git dep, no external crates.
 2. **Thread-safe by default** — concurrent variants use the stdlib mutex, a
-   futex where a caller blocks, and atomics for counters, job ids and relay
+   futex (Windows: `WaitOnAddress`) where a caller blocks, and atomics for counters, job ids and relay
    refcounts.
 3. **No per-call state in globals** — a file-scope global serialised only by a
    per-object mutex is clobbered by a second object using a different lock.

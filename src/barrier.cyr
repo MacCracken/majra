@@ -285,16 +285,12 @@ fn _cbarrier_check_release(state) {
 
 # Bump the futex word and wake EVERY parked waiter. Caller holds the set mutex.
 #
-# ⚠ INT_MAX, not a small count: the number of parked arrive_and_wait callers is
+# ⚠ All of them, not a small count: the number of parked arrive_and_wait callers is
 # unbounded (repeat arrivals under one name and non-members park too). This was
 # 1000, so a 1011-participant barrier left 10 threads in FUTEX_WAIT for good.
 fn _cbarrier_wake_all(state) {
     store64(state + 32, load64(state + 32) + 1);
-    # agnos: no futex — cooperative waiters spin on the released flag +
-    # sched_yield, so the wake is a no-op (nothing parked to wake).
-    #ifndef CYRIUS_TARGET_AGNOS
-    syscall(SYS_FUTEX, state + 32, FUTEX_WAKE, 0x7fffffff, 0, 0, 0);
-    #endif
+    _majra_wake_all(state + 32);
     return 0;
 }
 
@@ -429,14 +425,7 @@ fn cbarrier_arrive_and_wait(cbs, name, participant) {
         flag = load64(released_addr);
         if (flag == 1) { return 0; }
         if (flag == 2) { return MAJRA_ERR_BARRIER; }
-        # agnos: no futex_wait — yield to the cooperative scheduler and
-        # re-check the released flag (spin-yield replaces the parked wait).
-        #ifdef CYRIUS_TARGET_AGNOS
-        sys_sched_yield();
-        #endif
-        #ifndef CYRIUS_TARGET_AGNOS
-        syscall(SYS_FUTEX, futex_addr, FUTEX_WAIT, val, 0, 0, 0);
-        #endif
+        _majra_wait(futex_addr, val);
         flag = load64(released_addr);
         if (flag == 1) { return 0; }
         if (flag == 2) { return MAJRA_ERR_BARRIER; }

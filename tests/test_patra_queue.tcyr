@@ -29,12 +29,22 @@ include "src/metrics.cyr"
 include "src/queue.cyr"
 include "src/patra_queue.cyr"
 
+# Where a queue file goes. Windows has no /tmp, so there the same name lands in
+# the directory the suite runs in, with this process's id on it.
+fn _tp(path) {
+    #ifdef CYRIUS_TARGET_WIN
+    return test_scratch(path + 5);
+    #else
+    return path;
+    #endif
+}
+
 fn test_patra_queue() {
     patra_init();
     # Use /tmp for the test db; unlink first if it exists.
-    xunlink("/tmp/majra_patra_queue_test.patra");
+    xunlink(_tp("/tmp/majra_patra_queue_test.patra"));
 
-    var q = patra_queue_new("/tmp/majra_patra_queue_test.patra");
+    var q = patra_queue_new(_tp("/tmp/majra_patra_queue_test.patra"));
     assert(q != 0, "patra_queue opened");
     assert_eq(patra_queue_queued_count(q), 0, "fresh queue is empty");
 
@@ -67,14 +77,14 @@ fn test_patra_queue() {
     patra_queue_close(q);
 
     # Reopen and verify persistence.
-    var q2 = patra_queue_new("/tmp/majra_patra_queue_test.patra");
+    var q2 = patra_queue_new(_tp("/tmp/majra_patra_queue_test.patra"));
     assert(q2 != 0, "reopen");
     assert_eq(patra_queue_queued_count(q2), 1, "reopen: 1 queued persisted");
     assert_eq(patra_queue_running_count(q2), 1, "reopen: 1 running persisted");
     assert_eq(patra_queue_completed_count(q2), 1, "reopen: 1 completed persisted");
 
     patra_queue_close(q2);
-    xunlink("/tmp/majra_patra_queue_test.patra");
+    xunlink(_tp("/tmp/majra_patra_queue_test.patra"));
     println("  patra_queue: ok");
 }
 
@@ -82,8 +92,8 @@ fn test_patra_queue() {
 # patra_exec return, and the 255-byte STR cap that silently dropped jobs.
 fn test_patra_queue_hardening() {
     patra_init();
-    xunlink("/tmp/majra_patra_hardening_test.patra");
-    var q = patra_queue_new("/tmp/majra_patra_hardening_test.patra");
+    xunlink(_tp("/tmp/majra_patra_hardening_test.patra"));
+    var q = patra_queue_new(_tp("/tmp/majra_patra_hardening_test.patra"));
     assert(q != 0, "hardening queue opened");
 
     #
@@ -126,7 +136,7 @@ fn test_patra_queue_hardening() {
     assert_eq(patra_queue_complete(q, 999999), 0, "complete on a missing id reports 0 rows");
 
     patra_queue_close(q);
-    xunlink("/tmp/majra_patra_hardening_test.patra");
+    xunlink(_tp("/tmp/majra_patra_hardening_test.patra"));
     println("  patra_queue_hardening: ok");
 }
 
@@ -147,7 +157,7 @@ fn _pq_unlink(p) {
 # then marked BOTH colliding rows running while delivering one.
 fn test_patra_queue_two_handles() {
     patra_init();
-    var p = "/tmp/majra_patra_two_handles_test.patra";
+    var p = _tp("/tmp/majra_patra_two_handles_test.patra");
     _pq_unlink(p);
     var a = patra_queue_new(p);
     var b = patra_queue_new(p);
@@ -201,7 +211,7 @@ fn test_patra_queue_two_handles() {
 # id on the first dequeue.
 fn test_patra_queue_legacy_dup_ids() {
     patra_init();
-    var p = "/tmp/majra_patra_dup_ids_test.patra";
+    var p = _tp("/tmp/majra_patra_dup_ids_test.patra");
     _pq_unlink(p);
     var db = patra_open(p);
     assert(db != 0, "dup ids: raw open");
@@ -251,7 +261,7 @@ fn test_patra_queue_legacy_dup_ids() {
 # continuity past the existing max and patra_queue_fail's 1/0 return.
 fn test_patra_queue_legacy_str_payload() {
     patra_init();
-    var p = "/tmp/majra_patra_legacy_str_test.patra";
+    var p = _tp("/tmp/majra_patra_legacy_str_test.patra");
     _pq_unlink(p);
     var db = patra_open(p);
     assert(db != 0, "legacy STR: raw open");
@@ -286,7 +296,7 @@ fn test_patra_queue_legacy_str_payload() {
 # must not be delivered. 2.12.4: nor block the queue — it is moved to FAILED
 # and a job enqueued behind it is delivered.
 fn test_patra_queue_corrupt_text_ref() {
-    var p = "/tmp/majra_patra_corrupt_ref_test.patra";
+    var p = _tp("/tmp/majra_patra_corrupt_ref_test.patra");
     _pq_unlink(p);
     var q = patra_queue_new(p);
     assert(q != 0, "corrupt ref: queue opened");
@@ -369,7 +379,7 @@ fn test_patra_queue_corrupt_text_ref() {
 # kept the WAL path too, 40 bytes here, until patra 1.17.0.
 fn test_patra_queue_open_close_bump() {
     patra_init();
-    var p = "/tmp/majra_patra_open_bump.patra";
+    var p = _tp("/tmp/majra_patra_open_bump.patra");
     _pq_unlink(p);
     var q = patra_queue_new(p);
     assert(q != 0, "open bump: queue opened");
@@ -400,7 +410,7 @@ fn test_patra_queue_open_close_bump() {
 # own fault seams.
 fn test_patra_queue_read_fault_rolls_back() {
     patra_init();
-    var p = "/tmp/majra_patra_read_fault.patra";
+    var p = _tp("/tmp/majra_patra_read_fault.patra");
     _pq_unlink(p);
     var q = patra_queue_new(p);
     assert(q != 0, "read fault: queue opened");
@@ -522,7 +532,7 @@ fn _psh_poller(k) {
 
 fn test_patra_queue_shared_handle() {
     patra_init();
-    var p = "/tmp/majra_patra_shared_handle.patra";
+    var p = _tp("/tmp/majra_patra_shared_handle.patra");
     _pq_unlink(p);
     _psh_q = patra_queue_new(p);
     assert(_psh_q != 0, "shared: queue opened");
@@ -586,10 +596,10 @@ fn _pqs_check(k, refused_msg, durable_msg) {
 
 fn test_patra_queue_open_during_concurrent_use() {
     patra_init();
-    var pa = "/tmp/majra_patra_stall_a.patra";
-    var pb = "/tmp/majra_patra_stall_b.patra";
-    var pc = "/tmp/majra_patra_stall_c.patra";
-    var pd = "/tmp/majra_patra_stall_d.patra";
+    var pa = _tp("/tmp/majra_patra_stall_a.patra");
+    var pb = _tp("/tmp/majra_patra_stall_b.patra");
+    var pc = _tp("/tmp/majra_patra_stall_c.patra");
+    var pd = _tp("/tmp/majra_patra_stall_d.patra");
     _pq_unlink(pa); _pq_unlink(pb); _pq_unlink(pc); _pq_unlink(pd);
     store64(&_pqs_q, patra_queue_new(pa));
     store64(&_pqs_q + 8, patra_queue_new(pb));

@@ -26,6 +26,10 @@ cyrius build --no-deps tests/test_patra_queue.tcyr build/test_patra_queue && ./b
 # The relay bundle's suite on x86_64, aarch64 (qemu) and Windows (wine)
 sh tests/relay-targets.sh
 
+# Every suite, fuzz harness and example on Windows: under wine, or on a real machine over ssh
+sh tests/windows.sh
+sh tests/windows.sh <ssh-host>
+
 # All of the above, then the benches, in one go (exits non-zero if any suite fails)
 sh tests/test.sh
 
@@ -41,14 +45,14 @@ cyrius build --no-deps tests/soak/soak_queue.cyr build/soak_queue && ./build/soa
 | Suite | File | Assertions | Coverage |
 |-------|------|-----------|----------|
 | Core | `src/main.cyr` | 205 | All 15 core modules + relay dedup, envelope-id entropy (non-zero *and* distinct), `_majra_sleep_ns` floor |
-| Expanded | `tests/test_core.tcyr` | 754 | Deep: queue lifecycle, pubsub patterns, DAG retry (outcome + elapsed backoff), fleet routing, circuit breaker, integration, multi-threaded barrier (proves blocking, not just a counter), concurrency + wildcard-alignment, relay / ratelimit / priority-queue regressions. Per-release additions: CHANGELOG.md |
-| Backends | `tests/test_backends.tcyr` | 605 | base64, SHA-1, AES-256-GCM, signed envelopes, admin endpoint, WebSocket, RESP, PG wire, SCRAM-SHA-256 (RFC 7677 vector, a fake SCRAM server) and PG over TLS (fixture CA, `tests/fixtures/`) |
+| Expanded | `tests/test_core.tcyr` | 757 | Deep: queue lifecycle, pubsub patterns, DAG retry (outcome + elapsed backoff), fleet routing, circuit breaker, integration, multi-threaded barrier (proves blocking, not just a counter), concurrency + wildcard-alignment, relay / ratelimit / priority-queue regressions. Per-release additions: CHANGELOG.md |
+| Backends | `tests/test_backends.tcyr` | 616 | base64, SHA-1, AES-256-GCM, signed envelopes, admin endpoint, WebSocket, RESP, PG wire, SCRAM-SHA-256 (RFC 7677 vector, a fake SCRAM server) and PG over TLS (fixture CA, `tests/fixtures/`) |
 | Patra queue | `tests/test_patra_queue.tcyr` | 113 | Durable enqueue / priority dequeue / complete / counts / reopen persistence, pre-2.6.9 STR files, a corrupt TEXT ref failed so the job behind it is delivered, open/close bump growth, a failed page read inside an enqueue that must leave the file as it was, one handle shared by three threads (watchdog-guarded), three writers on three files during opens of a fourth (refused vs lost told apart) |
 | Relay bundle | `tests/test_relay_bundle.tcyr` | 106 | `dist/majra-relay.cyr` as a consumer gets it, on three targets: sending, a full subscriber, unsubscribe and closed channels, every rule of `relay_receive`, gaps, eviction, two nodes, two sending threads with a waiting reader, two receiving threads, the clocks, ids, namespaces, hooks and errors under it, and no bump memory kept by steady traffic. See [Windows](#windows-the-relay-bundle-under-wine) |
-| Live | `tests/test_live.tcyr` | 47 | 7 Redis + 6 PostgreSQL test functions (SCRAM and TLS since 2.13.0) in `tests/test_live.tcyr`. **CI-only** — needs Redis on :6379 + PostgreSQL on :5432, so a dev-box "full matrix" run is 1,783, not 1,830 |
-| **Total** | | **1,830** (1,783 CI + 47 live) | |
+| Live | `tests/test_live.tcyr` | 47 | 7 Redis + 6 PostgreSQL test functions (SCRAM and TLS since 2.13.0) in `tests/test_live.tcyr`. **CI-only** — needs Redis on :6379 + PostgreSQL on :5432, so a dev-box "full matrix" run is 1,797, not 1,844 |
+| **Total** | | **1,844** (1,797 CI + 47 live) | |
 
-Every non-live suite, fuzz harness, soak, example and the benchmark binary also passes cross-built for aarch64 under `qemu-aarch64` (since 2.7.3; re-verified at 2.9.3 under 6.6.20, at 2.10.0 under 6.7.9, at 2.10.1, 2.11.0 and 2.12.0, at 2.12.1 under 6.7.18, and at 2.13.1 under 6.7.24 — the expanded suite reports three fewer there (751 at 2.13.1), its one x86-only test carrying three asserts). Since 2.12.2 CI runs the suites (25× each; the relay bundle's since 2.13.2), the fuzz harnesses and the examples there on every push; soaks and the benchmark binary stay by hand — see [aarch64 cross-build](#aarch64-cross-build-qemu-user) below.
+Every non-live suite, fuzz harness, soak, example and the benchmark binary also passes cross-built for aarch64 under `qemu-aarch64` (since 2.7.3; re-verified at 2.9.3 under 6.6.20, at 2.10.0 under 6.7.9, at 2.10.1, 2.11.0 and 2.12.0, at 2.12.1 under 6.7.18, and at 2.13.1 under 6.7.24 — the expanded suite reports three fewer there (754 at 2.13.3), its one x86-only test carrying three asserts). Since 2.12.2 CI runs the suites (25× each; the relay bundle's since 2.13.2), the fuzz harnesses and the examples there on every push; soaks and the benchmark binary stay by hand — see [aarch64 cross-build](#aarch64-cross-build-qemu-user) below.
 
 `test_patra_queue` was split out at 2.4.0 to stay under the then-16384 cc5 fixup cap (patra pulls sakshi + io + fs transitively); the table starts at 1,048,576 entries and grows on demand at the 6.7.24 pin (growable since cyrius 6.2.0), and the split is kept as documented architecture.
 
@@ -179,24 +183,28 @@ cyrius binaries carry no symbol table, so gdb shows every frame as `?? ()`. The 
 
 4. **Read the frame.** cyrius's aarch64 frame convention is **parameters first, then locals, in declaration order, one 8-byte slot each below the frame pointer**: the first parameter at `[x29-8]`, the second at `[x29-16]`, the first local after the last parameter, and so on (`_map_find(m, key)` spills `x0` → `[x29-8]`, `x1` → `[x29-16]`, and its first local lands at `[x29-24]`). `x/4gx $x29-32` in the same session dumps the first four slots. `[x29]` is the caller's saved `x29` and `[x29+8]` the return address, so when the fault is inside a stdlib function — as it was — walk one frame up and read the caller's slots the same way; resolve the return address against the map to name it.
 
-## Windows: the relay bundle under wine
+## Windows
 
-`dist/majra-relay.cyr` is the one bundle that promises Windows (since 2.13.2). `tests/relay-targets.sh` checks it, here and in CI:
+Every bundle runs on Windows since 2.13.3. Two scripts hold them to it, here and in CI's `windows-wine` job:
 
 ```bash
-sh tests/relay-targets.sh                      # x86_64, aarch64 and windows
-LOOPS=25 sh tests/relay-targets.sh windows     # as CI's windows-wine job runs it
+sh tests/windows.sh                            # five suites, three fuzz harnesses, two examples, under wine
+LOOPS=10 sh tests/windows.sh                   # the suites ten times, as CI does
+sh tests/windows.sh <ssh-host>                 # the same programs on a real Windows machine
+LOOPS=25 sh tests/relay-targets.sh windows     # the relay bundle, compared with the x86_64 run byte for byte
 ```
 
-It fails if:
+`windows.sh` fails if any bundle uses a name Windows lacks, if a build prints a warning (an undefined function is only a warning in cyrius, and a trap when it is called), or if a program does not exit 0 with `0 failed`. `relay-targets.sh` also fails if the committed bundle is not what `src/` makes, or if one byte of output differs from x86_64's; so that suite must not print what depends on the target, the clock or the thread schedule.
 
-- the committed bundle is not what `src/` makes, or `distlib` leaves a name undefined on any target;
-- the suite's build prints a warning. An undefined function is only a warning in cyrius, and a trap when it is called;
-- a run does not report `0 failed`, or prints anything else than the x86_64 run. So the suite must not print what depends on the target, the clock or the thread schedule.
+**Wine is not Windows**, and CI has only wine (Ubuntu 24.04's 9.0; its note that wine32 is missing is harmless, the programs are 64-bit). So run `sh tests/windows.sh <ssh-host>` before a release that touched threads, sockets or files. The host needs OpenSSH and PowerShell. Everything goes to one new directory in the remote user's temp directory and is removed at the end; a program is stopped after 60 s. The live suite's Windows build is run by hand too, against the servers of [Live Test Setup](#live-test-setup): `cyrius build --win --no-deps tests/test_live.tcyr build/test_live.exe && wine build/test_live.exe`.
 
-It needs `wine` and `qemu-aarch64` on the path; name the targets to leave one out. `tests/test.sh` leaves out what the machine lacks and says so. CI's wine is Ubuntu 24.04's 9.0, installed with `--no-install-recommends wine`; its note that wine32 is missing is harmless, since the programs are 64-bit. Wine is not Windows: nothing here has run on Windows itself.
+What a test has to know about Windows:
 
-A module joins `[lib.relay]` only if it runs there, with its tests in that suite. `queue`, `barrier` and `dag` can't today (`SYS_FUTEX`), nor `fleet`, which needs `queue`, nor `ipc` (Unix sockets).
+- It has no `sys_socketpair`, `sys_pipe`, `sys_fcntl` or `/tmp`. `tests/test_backends.tcyr` starts with helpers that do the same on every target (`_tb_socketpair`, `_tb_close_hard`, `_tb_fd_open`, `_tb_read_now`), and `test_scratch(name)` gives a file name.
+- A row that can't run there is `assert_skip("why")`, so the summary counts it.
+- More in [`cyrius-quirks.md`](../development/cyrius-quirks.md) #15.
+
+The queue suite syncs every write and is timed. It fails on any target when its files are on a slow disk: at 42 ms per synced write, the Linux build failed as well. The scripts work in `$TMPDIR` or `/tmp`.
 
 ## agnos cross-build
 

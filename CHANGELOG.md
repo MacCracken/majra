@@ -5,6 +5,82 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.13.3] - 2026-12-29
+
+**Every bundle builds and runs on Windows.** 2.13.2 brought the relay there; the core, signed, admin
+and backends bundles follow. No function is added, removed or changed for a caller on Linux.
+**1,797 assertions** (core 205 · expanded 757 · backends 616 · patra-queue 113 · relay bundle 106),
+plus 47 live.
+
+### Added
+
+- **Windows 8 or later for all five bundles** (`cyrius build --win`). `distlib` finds nothing
+  undefined in any of them on any target.
+  - **What works as on Linux**: everything but the one below, including blocking dequeues, barriers,
+    parallel workflows, Redis, PostgreSQL with SCRAM and TLS, WebSocket framing, encrypted IPC over a
+    TCP connection, the durable queue and the admin endpoint.
+  - **What does not**: `ipc_bind`, `ipc_accept` and `ipc_connect` answer `Err(MAJRA_ERR_IPC)`, as on
+    agnos, because there are no Unix sockets to give.
+  - ⚠ **A durable queue's file is not private by itself there.** Windows has no `0600`: the file takes
+    the access list of its directory.
+
+### Fixed
+
+- **`redis_connect` and `pg_connect` kept 16 bytes for good on every call**, one socket address each.
+  100 connects to a local server left 1,600 bytes on the heap that never frees, and leave 0 now.
+- **The Redis, PostgreSQL and WebSocket modules sent raw Linux call numbers.** On Windows they built
+  without a warning and could not connect. On agnos the same two numbers are other calls altogether.
+  Every socket call is one of `lib/net.cyr`'s now.
+- **WebSocket, Redis and PostgreSQL writes no longer risk SIGPIPE on macOS.** They were a plain
+  `write` there, and the stdlib's send sets `SO_NOSIGPIPE`. Not run on a Mac.
+
+### Changed
+
+- **`queue`, `barrier` and `dag` park through three private functions** in `src/counter.cyr`:
+  `_majra_wait`, `_majra_wake_one` and `_majra_wake_all`, over a futex, Windows's `WaitOnAddress`, or
+  a yield on agnos. They replace six futex calls, each with its own agnos branch.
+- **Three hand-written send loops are gone.** `sock_send_all` does what each of them did.
+- **The admin and backends sidecars no longer list `syscalls`**: `sandhi` brings it.
+- **`_ipc_shutdown` also cancels a socket's pending calls on Windows.** There `shutdown` alone wakes no
+  thread parked in a receive or a send, so `encrypted_ipc_close` would have waited forever for its own
+  reader. Measured on Windows and under wine.
+
+### Performance
+
+- **Interleaved A/B against 2.13.2**, minimum of 12 runs each, on a loaded machine: `barrier_cycle`
+  1,203 → 1,198 ns, `mq_enqueue_4producers` 745 → 747 ns, `mq_lifecycle` 1,138 → 1,111 ns. The targets
+  whose code did not change moved by up to 10 % either way, so read these as level.
+- **A Redis bulk reply costs 0.36 µs more to read**, 5.19 → 5.54 µs over a socket pair (minimum of 10
+  runs): the line reader takes one byte per call, and each call goes through the stdlib now.
+
+### Tests
+
+- **`tests/test_backends.tcyr`: 605 → 616.** It opens every socket through helpers that work on every
+  target. New: a shutdown wakes a parked reader and a parked writer and keeps the descriptor taken; the
+  admin endpoint answers `/health` over TCP, where only its handler was tested. On Windows 594 run and
+  2 are skipped by name: the pipe rows, and the Unix-socket tests give way to the error they answer.
+- **`tests/test_core.tcyr`: 754 → 757.** A wait compares 4 bytes, not 8. With 8, every result is right
+  and a waiter spins a core.
+- **`tests/windows.sh`** builds the five suites, the fuzz harnesses and the examples for Windows and
+  runs them under wine, or on a real machine named on the command line.
+- **CI's wine job runs all of it**, the suites 10 times.
+
+### Verified
+
+- **On a real Windows machine** (10.0.26300): four rounds of the five suites, the three fuzz harnesses
+  and the two examples, all clean.
+- **Under wine**: 11.23, the expanded suite 10 times, backends 12 and patra-queue 8, all clean; and
+  Ubuntu 24.04's 9.0, with the CI job's own steps in a container.
+- **The live suite's Windows build**, under wine, against `redis:7-alpine` and `postgres:16-alpine` with
+  SCRAM and TLS: 47 / 47, as on Linux.
+- **The new code can fail its tests.** Five broken versions of the Windows side are each caught: a wait
+  that compares 8 bytes, a wake-all that wakes one, a wake that does nothing, a shutdown that cancels
+  nothing, and Unix sockets left switched on.
+- **CI's steps, run here from a clean copy of the tree**, all pass. Under `qemu-aarch64` 11.1.3 each of
+  the five suites is clean 25 times out of 25. The four soaks pass on x86_64, aarch64 and Windows.
+- `cyrius audit` still exits 1 for its docs stage alone: 352 functions without a comment, as before.
+- ⚠ **Found, and not fixed here**: `encrypted_ipc_close` waits forever while another thread is parked in
+  `encrypted_ipc_send`. It does so on every target, in 2.13.2 as well. Roadmap, 2.13.4.
 ## [2.13.2] - 2026-12-29
 
 A fifth bundle, **`dist/majra-relay.cyr`**: the relay alone, and the first majra bundle that builds

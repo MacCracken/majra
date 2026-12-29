@@ -8,6 +8,30 @@
 # umask, which on a typical 022 process yields a world-connectable socket —
 # and majra performs no peer-credential check, so connecting IS authenticating.
 # A caller needing group access must widen the mode itself after ipc_bind.
+#
+# agnos and Windows have no Unix sockets (the Windows stdlib has none to give),
+# so there ipc_bind, ipc_accept and ipc_connect answer Err(MAJRA_ERR_IPC) and
+# the caller takes an in-process or network path. The framing below them works
+# on any connected stream descriptor.
+#ifdef CYRIUS_TARGET_LINUX
+#define _MAJRA_UNIX_SOCKETS 1
+#endif
+#ifdef CYRIUS_TARGET_MACOS
+#define _MAJRA_UNIX_SOCKETS 1
+#endif
+#ifdef CYRIUS_TARGET_WIN
+# The PE backend's numbers for Winsock's own calls: a descriptor there is a
+# socket the caller connected with lib/net.cyr, and plain read, write and close
+# are not made for one. lib/net.cyr wraps these too, but the core bundle has no
+# other use for it.
+enum _IpcPe {
+    _IPC_PE_CLOSE = 0xF023;             # closesocket(s)
+    _IPC_PE_CANCEL = 0xF031;            # CancelIoEx(s, 0): every pending call
+    _IPC_PE_SHUTDOWN = 0xF046;          # shutdown(s, how)
+    _IPC_PE_SEND = 0xF047;              # send(s, buf, len, flags)
+    _IPC_PE_RECV = 0xF048;              # recv(s, buf, len, flags)
+}
+#endif
 
 # Linux x86_64 syscall numbers for networking.
 #
@@ -16,19 +40,14 @@
 # unchanged in the 6.6.6 one, which routes 60 source numbers where 6.6.4
 # routed 44), so they issue the right syscall on both Linux arches. They are
 # kept as target-neutral `_SYS_*` names rather than the peers' `SYS_SOCKET`
-# etc.
-# because the agnos and Windows peers do not declare those, and the backends
-# (`src/redis_backend.cyr`, `src/postgres_backend.cyr`) reuse the same numbers
-# without a target guard.
+# etc. because the agnos and Windows peers do not declare those. Issued only where
+# `_MAJRA_UNIX_SOCKETS` is defined, except shutdown.
 #
 # ⚠ `fchmod` (91) was NOT a row and so ran as capset(2) on aarch64-Linux —
 # every `ipc_bind` failed there. It goes through the per-target `sys_fchmod`
 # wrapper now (see `ipc_bind`); do not re-add a `var _SYS_FCHMOD` here.
 # `sys_fchmod` exists on the two Linux peers and macOS (all via
-# `lib/syscalls_linux_common.cyr`); the `#ifndef CYRIUS_TARGET_AGNOS` arms
-# below are also what a Windows build would compile, and Windows has neither
-# the wrapper nor AF_UNIX sockets — this transport has never been a Windows
-# surface, and 2.7.2's raw 91 was no more meaningful there.
+# `lib/syscalls_linux_common.cyr`), which is where the arms that use it compile.
 var _SYS_SOCKET = 41;
 var _SYS_CONNECT = 42;
 var _SYS_ACCEPT = 43;
@@ -149,7 +168,7 @@ fn _ipc_fd_harden(fd) {
 # listener and every live connection: it could accept() connections meant for
 # the server — and connecting IS authenticating here — around the 0600 mode.
 fn _ipc_socket() {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef _MAJRA_UNIX_SOCKETS
     return -1;
     #endif
     #ifdef CYRIUS_TARGET_LINUX
@@ -160,22 +179,29 @@ fn _ipc_socket() {
     if (fd >= 0) { _ipc_fd_harden(fd); }
     return fd;
     #endif
-    #ifdef CYRIUS_TARGET_WIN
-    return -1;
-    #endif
 }
 
 # shutdown(fd, SHUT_RDWR). Wakes a thread parked in read(2)/write(2) on `fd`
 # and fails every later I/O on it, WITHOUT releasing the descriptor number —
 # which is what makes it safe to call while another thread may still hold that
 # number. agnos has no AF_UNIX sockets and no half-close: no-op there.
+#
+# ⚠ On Windows shutdown alone wakes nobody: a parked recv or send stays parked
+# until the socket is closed (measured on Windows and under wine, 2.13.3). So
+# its pending calls are cancelled too, AFTER the shutdown: a call that starts in
+# between fails on the shutdown.
 fn _ipc_shutdown(fd) {
     if (fd < 0) { return 0; }
     #ifdef CYRIUS_TARGET_AGNOS
     return 0;
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #else
+    #ifdef CYRIUS_TARGET_WIN
+    var r = syscall(_IPC_PE_SHUTDOWN, fd, _SHUT_RDWR);
+    syscall(_IPC_PE_CANCEL, fd, 0);
+    return r;
+    #else
     return syscall(_SYS_SHUTDOWN, fd, _SHUT_RDWR);
+    #endif
     #endif
 }
 
@@ -191,10 +217,9 @@ fn _ipc_shutdown(fd) {
 # accepted for this purpose. Anything unexpected fails closed. A live server
 # refused this way sees one connection that closes without sending a byte.
 fn _ipc_clear_stale(path, sa) {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef _MAJRA_UNIX_SOCKETS
     return -1;
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #else
     var st = fl_alloc(256);
     if (st == 0) { return -1; }
     memset(st, 0, 256);
@@ -226,16 +251,13 @@ fn _ipc_clear_stale(path, sa) {
 }
 
 # IPC Server: bind to a Unix socket path, listen.
-# agnos has no AF_UNIX domain sockets — the whole ipc transport fail-closes
-# there (callers fall back to an in-process or network path). Guarding the
-# three connection-establishing fns keeps the raw Linux socket numbers
-# (41/42/43/49/50, which mean sleep_ms/kbscan/spawn_path/... on agnos) off
-# the agnos target.
+# Where there are no Unix sockets the three connection-establishing fns fail
+# closed. That also keeps the raw Linux socket numbers (41/42/43/49/50, which
+# mean sleep_ms/kbscan/spawn_path/... on agnos) off those targets.
 fn ipc_bind(path) {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef _MAJRA_UNIX_SOCKETS
     return Err(MAJRA_ERR_IPC);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #else
     var sa = _sockaddr_un(path);
     if (sa == 0) { return Err(MAJRA_ERR_IPC); }
     var fd = _ipc_socket();
@@ -284,10 +306,9 @@ fn ipc_bind(path) {
 
 # Accept a connection. Returns client fd.
 fn ipc_accept(server_fd) {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef _MAJRA_UNIX_SOCKETS
     return Err(MAJRA_ERR_IPC);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #else
     # accept4(SOCK_CLOEXEC): the accepted fd must not leak into exec'd children
     # any more than the listener (see `_ipc_socket`). sys_accept4 composes it
     # from accept + fcntl on macOS.
@@ -302,10 +323,9 @@ fn ipc_accept(server_fd) {
 
 # Connect to a Unix socket path. Returns fd.
 fn ipc_connect(path) {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef _MAJRA_UNIX_SOCKETS
     return Err(MAJRA_ERR_IPC);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #else
     var sa = _sockaddr_un(path);
     if (sa == 0) { return Err(MAJRA_ERR_IPC); }
     var fd = _ipc_socket();
@@ -337,6 +357,9 @@ fn _ipc_write_full(fd, buf, len) {
             if (w == -88) { use_send = 0; }         # ENOTSOCK: a pipe or file
         }
         #endif
+        #ifdef CYRIUS_TARGET_WIN
+        w = syscall(_IPC_PE_SEND, fd, buf + total, len - total, 0);
+        #endif
         if (w == -88) { w = syscall(SYS_WRITE, fd, buf + total, len - total); }
         if (w == -4) { w = 0; }
         elif (w <= 0) { return -1; }
@@ -350,7 +373,12 @@ fn _ipc_write_full(fd, buf, len) {
 fn _ipc_read_full(fd, buf, want) {
     var total = 0;
     while (total < want) {
-        var r = syscall(SYS_READ, fd, buf + total, want - total);
+        var r = 0;
+        #ifdef CYRIUS_TARGET_WIN
+        r = syscall(_IPC_PE_RECV, fd, buf + total, want - total, 0);
+        #else
+        r = syscall(SYS_READ, fd, buf + total, want - total);
+        #endif
         if (r == -4) { r = 0; }
         elif (r == 0) {
             if (total == 0) { return -2; }
@@ -429,5 +457,9 @@ fn ipc_frame_free(f) {
 
 # Close an IPC connection.
 fn ipc_close(fd) {
+    #ifdef CYRIUS_TARGET_WIN
+    syscall(_IPC_PE_CLOSE, fd);
+    #else
     syscall(SYS_CLOSE, fd);
+    #endif
 }

@@ -39,6 +39,7 @@ cyrius build --no-deps src/main.cyr build/majra && ./build/majra        # build 
 cyrius build --no-deps tests/test_backends.tcyr build/test_backends && ./build/test_backends
 cyrius distlib && cyrius distlib signed && cyrius distlib admin && cyrius distlib backends && cyrius distlib relay  # regenerate 5 dist bundles
 sh tests/relay-targets.sh                              # the relay bundle on x86_64, aarch64 (qemu) and Windows (wine)
+sh tests/windows.sh [ssh-host]                         # every suite on Windows: under wine, or on a real machine
 cyrius audit                                           # project sweep: fmt, lint, docs, tests, bench
 cyrius deny src/main.cyr                               # syscall/network policy (separate from audit)
 ```
@@ -79,7 +80,8 @@ Full test matrix + soak + fuzz + bench commands in [`docs/guides/testing.md`](do
 - **NEVER use `gh` CLI** — use `curl` against the GitHub API if needed
 - **Do not hardcode the Cyrius version in CI YAML** — the `cyrius = "..."` field in `cyrius.cyml` is the single source of truth. CI reads it dynamically.
 - **Do not forget to regenerate `dist/`** after any `src/` change — all five profile bundles must move together.
-- **Do not add a module to `[lib.relay]` that does not run on Windows.** It is the one bundle that promises that target (`sh tests/relay-targets.sh` checks it).
+- **Do not add a module to `[lib.relay]` that the relay does not use.** It is the small bundle.
+- **Every bundle runs on Windows.** Threads park through `_majra_wait` / `_majra_wake_one` / `_majra_wake_all` (`src/counter.cyr`), and TCP goes through `lib/net.cyr`: never `SYS_FUTEX` or a raw socket number elsewhere. `sh tests/windows.sh` checks it.
 - **Do not add dependencies beyond the Cyrius toolchain.** Crypto goes through sigil, which is itself a folded stdlib module since the 6.5.x line — majra declares zero git deps. **Do not add a `[deps.<name>]` block for anything the snapshot already ships**: `distlib` reclassifies it out of the stdlib leaves and silently drops it from the `.deps` sidecars.
 - **Do not commit `build/` or `lib/`** — both are gitignored, repopulated by `cyrius build` / `cyrius deps`.
 - **Do not skip benchmarks before claiming performance improvements.**
@@ -138,7 +140,7 @@ modules = ["dist/majra.cyr"]           # core engine, no crypto
 # modules = ["dist/majra-signed.cyr"]    core + signed envelopes (pulls sigil)
 # modules = ["dist/majra-admin.cyr"]     core + HTTP admin endpoint
 # modules = ["dist/majra-backends.cyr"]  everything
-# modules = ["dist/majra-relay.cyr"]     the relay alone, on Windows too
+# modules = ["dist/majra-relay.cyr"]     the relay alone
 ```
 
 Every tagged release MUST ship all five bundles. A consumer pinning a profile that's missing or stale breaks at `cyrius deps` time. CI's distribution-freshness gate enforces this on every push.
@@ -150,7 +152,7 @@ Every tagged release MUST ship all five bundles. A consumer pinning a profile th
 - **`cyrius deps` runs before any build/test step.** With `cyrius.lock` committed, `cyrius deps --verify` enforces hash match.
 - **Manifest completeness gate**: every `include "src/<file>.cyr"` in `src/main.cyr` must appear under `[lib] modules` in `cyrius.cyml`.
 - **Distribution freshness gate**: all five `cyrius distlib` invocations run; CI fails on `git diff dist/` non-empty.
-- **Cross-arch lanes**: the five suites cross-build for aarch64 and agnos, and the aarch64 builds run under `qemu-user`, looped. agnos has no runner — its column proves linking only. Windows is the relay bundle's alone: its suite runs under wine, looped, and must print what x86_64 prints.
+- **Cross-arch lanes**: the five suites cross-build for aarch64 and agnos, and the aarch64 builds run under `qemu-user`, looped. agnos has no runner — its column proves linking only. The five suites, the fuzz harnesses and the examples run on Windows under wine, the suites looped; the relay bundle's must print what x86_64 prints. Before a release they run on a real Windows machine too, by hand (`sh tests/windows.sh <ssh-host>`).
 - **Release tag pattern**: `v[0-9]+.[0-9]+.[0-9]+` or `[0-9]+.[0-9]+.[0-9]+` (semver shape enforced post-trigger).
 - **Version gate**: release asserts `VERSION == git tag` before building.
 - **Docs gate**: CI verifies `VERSION` appears as `[x.y.z]` heading in `CHANGELOG.md`.
