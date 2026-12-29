@@ -28,7 +28,7 @@ cyrius lib sync --full && cyrius deps
 # include order; every CI build passes it.
 cyrius build --no-deps src/main.cyr build/majra && ./build/majra
 
-# All four offline suites + benches (each suite is also buildable on its own;
+# All offline suites, the relay bundle on every target, benches (each suite is also buildable on its own;
 # see docs/guides/testing.md for the matrix, soak, fuzz and qemu runs)
 sh tests/test.sh
 
@@ -60,9 +60,11 @@ Before opening a PR, run `cyrius audit` and `cyrius deny src/main.cyr`; both mus
    the `include` in `src/main.cyr` — single-pass forward-reference resolution
    depends on it. Add it to `[lib.signed]` / `[lib.admin]` / `[lib.backends]`
    too if those profiles should carry it. CI's manifest-completeness gate
-   fails otherwise.
-6. Regenerate all four bundles and commit `dist/`:
-   `cyrius distlib && cyrius distlib signed && cyrius distlib admin && cyrius distlib backends`
+   fails otherwise. `[lib.relay]` is the bundle for Windows: a module joins it
+   only if it runs there, with its tests in `tests/test_relay_bundle.tcyr`
+   (`sh tests/relay-targets.sh` checks both).
+6. Regenerate all five bundles and commit `dist/`:
+   `cyrius distlib && cyrius distlib signed && cyrius distlib admin && cyrius distlib backends && cyrius distlib relay`
    CI's distribution-freshness gate fails on a non-empty `git diff dist/`.
 7. Update `README.md` with the new module's entry.
 

@@ -6,7 +6,10 @@ type: state
 
 # Documentation Health — majra
 
-> **Last refresh**: 2026-12-24 (2.13.1) — the cyrius 6.7.24 pin move and the double
+> **Last refresh**: 2026-12-29 (2.13.2) — the relay bundle: CHANGELOG, state, testing (a
+> Windows section), README, overview, CLAUDE, CONTRIBUTING, dependency-watch and
+> threat-model count five bundles and say which one runs on Windows; kiran's issue is
+> resolved and archived. 2.13.1 before it — the cyrius 6.7.24 pin move and the double
 > free it would have made: CHANGELOG, state (pin, folds, lock, footprint, counts, the
 > patra in-flight row dropped), roadmap (the map compaction, the patra item and the
 > `chan_new` note deleted), quirks (#14 new), dependency-watch, testing, README (the
@@ -40,16 +43,16 @@ majra-shaped.
 
 ---
 
-## At a glance — 2026-10-15
+## At a glance — 2026-12-29
 
-**31 tracked markdown files**: 6 at the root, 23 under `docs/`, 2 under
-`tests/soak/`.
+**32 tracked markdown files**: 6 at the root, 24 under `docs/`, 2 under
+`tests/` (`fixtures/` and `soak/`).
 
 | Bucket | Count | What it means |
 |---|---|---|
-| ✅ **Fresh** — checked on 2026-10-15 (2.11.0 sweep, 2.12.0 touch-ups); the CI-lane ones at 2.12.2, the PostgreSQL ones and the new fixtures README at 2.13.0, the pin-carrying ones on 2026-12-24 (2.13.1) | 16 | Living docs; refreshed every release |
+| ✅ **Fresh** — checked on 2026-10-15 (2.11.0 sweep, 2.12.0 touch-ups); the CI-lane ones at 2.12.2, the PostgreSQL ones and the new fixtures README at 2.13.0, the pin-carrying ones on 2026-12-24 (2.13.1), the ones that name the bundles on 2026-12-29 (2.13.2) | 16 | Living docs; refreshed every release |
 | 🔵 **Evergreen** — no version-tied claims | 1 | `CODE_OF_CONDUCT.md` (plus `LICENSE`, not markdown). Re-read annually |
-| 📦 **Frozen by design** — point-in-time records, never refreshed in place | 14 | 5 audit reports, 2 benchmark snapshots, 4 migration guides, 3 archived issues |
+| 📦 **Frozen by design** — point-in-time records, never refreshed in place | 15 | 5 audit reports, 2 benchmark snapshots, 4 migration guides, 4 archived issues |
 | 🟡 **Stale** | 0 | |
 
 ---
@@ -58,19 +61,19 @@ majra-shaped.
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `README.md` | 2026-12-24 | ✅ Fresh | Module table, architecture header and Rust comparison (v2.13.1: 10,875 lines across 22 modules; 11,749 across 23 files with `src/main.cyr`), the postgres row and example (2.13.0), the sidecar table (`alloc` left core and signed at 2.13.1), the toolchain floor (6.7.21 since 2.13.1, measured on both sides), test count 1,677, toolchain row 6.7.24. Names the version in six places — re-measure each on every release |
-| `CHANGELOG.md` | 2026-12-24 | ✅ Fresh | Source of truth for shipped work. `[2.13.1]` is the 6.7.24 pin move, the double free and the patra read-fault test; `[2.13.0]` is PostgreSQL SCRAM + TLS and the namespace release; `[2.12.4]` is the P(-1) pass (the shared-handle data loss, the corrupt-job queue block, the per-open leak) and the pinned roadmap; `[2.12.3]` is the qemu `EFAULT` root cause and the pinned qemu; `[2.12.2]` is the CI lanes (aarch64 run, agnos suites); `[2.12.1]` is the 6.7.18 pin move; `[2.12.0]` folds in the post-2.11.0 roadmap / doc sweep; the stray empty `[Unreleased]` heading between 2.1.1 and 2.1.0 (compare link to v1.0.4) is gone |
-| `CLAUDE.md` | 2026-12-24 | ✅ Fresh | Durable rules only — no inlined state. Language conventions re-checked at 6.7.24 (bare `return;` refused in a `: bool` fn, block-scoped `var`; reserved words at 6.7.9); the roadmap description matches its release-target shape; CI / Release shape names the cross-arch lanes (2.12.2) |
-| `CONTRIBUTING.md` | 2026-12-24 | ✅ Fresh | The live-test note describes scram-sha-256 + ssl, as CI runs it (2.13.1); points at `sh tests/test.sh`; `cyrius audit` vs `cyrius deny` split stated; style examples name code that exists. One toolchain-tied figure (the fixup table) tracks `cyrius-quirks.md` §2 |
+| `README.md` | 2026-12-29 | ✅ Fresh | The relay bundle and its Windows target, the one-bundle rule and kiran's row (2.13.2). Module table, architecture header and Rust comparison (v2.13.2: 10,875 lines across 22 modules; 11,749 across 23 files with `src/main.cyr`), the postgres row and example (2.13.0), the sidecar table (`alloc` left core and signed at 2.13.1), the toolchain floor (6.7.21 since 2.13.1, measured on both sides), test count 1,783, toolchain row 6.7.24. Names the version in six places — re-measure each on every release |
+| `CHANGELOG.md` | 2026-12-29 | ✅ Fresh | Source of truth for shipped work. `[2.13.2]` is the relay bundle and its three-target suite; `[2.13.1]` is the 6.7.24 pin move, the double free and the patra read-fault test; `[2.13.0]` is PostgreSQL SCRAM + TLS and the namespace release; `[2.12.4]` is the P(-1) pass (the shared-handle data loss, the corrupt-job queue block, the per-open leak) and the pinned roadmap; `[2.12.3]` is the qemu `EFAULT` root cause and the pinned qemu; `[2.12.2]` is the CI lanes (aarch64 run, agnos suites); `[2.12.1]` is the 6.7.18 pin move; `[2.12.0]` folds in the post-2.11.0 roadmap / doc sweep; the stray empty `[Unreleased]` heading between 2.1.1 and 2.1.0 (compare link to v1.0.4) is gone |
+| `CLAUDE.md` | 2026-12-29 | ✅ Fresh | Durable rules only — no inlined state. Five bundles and five suites, and the rule for `[lib.relay]` (2.13.2). Language conventions re-checked at 6.7.24 (bare `return;` refused in a `: bool` fn, block-scoped `var`; reserved words at 6.7.9); the roadmap description matches its release-target shape; CI / Release shape names the cross-arch lanes (2.12.2) |
+| `CONTRIBUTING.md` | 2026-12-29 | ✅ Fresh | Says when a module joins `[lib.relay]` (2.13.2). The live-test note describes scram-sha-256 + ssl, as CI runs it (2.13.1); points at `sh tests/test.sh`; `cyrius audit` vs `cyrius deny` split stated; style examples name code that exists. One toolchain-tied figure (the fixup table) tracks `cyrius-quirks.md` §2 |
 | `SECURITY.md` | 2026-12-24 | ✅ Fresh | The PostgreSQL row describes `pg_connect_tls`, SCRAM and what plaintext `pg_connect` leaves exposed (2.13.1); all five audits listed; the other attack-surface rows re-checked against the code at 2.11.0; supported-versions table reads `current: see VERSION`, so it does not drift per release |
 | `CODE_OF_CONDUCT.md` | 2026-08-22 | 🔵 Evergreen | Standard text |
-| `VERSION` (not markdown) | 2026-12-24 | ✅ Fresh | `2.13.1`, pending tag |
+| `VERSION` (not markdown) | 2026-12-29 | ✅ Fresh | `2.13.2`, pending tag |
 
 ## Tier 2 — Architecture (`docs/architecture/`)
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `overview.md` | 2026-12-24 | ✅ Fresh | Module map labelled v2.13.1, its PostgreSQL entry naming SCRAM and TLS; principle 3 records `metrics` as the last global holdout, gone at 2.12.0; principle 5 names the key cap; latencies quote the 2.11.0 bench row |
+| `overview.md` | 2026-12-29 | ✅ Fresh | Five profiles and which targets each has (2.13.2). Module map labelled v2.13.2, its PostgreSQL entry naming SCRAM and TLS; principle 3 records `metrics` as the last global holdout, gone at 2.12.0; principle 5 names the key cap; latencies quote the 2.11.0 bench row |
 
 `docs/architecture/` holds majra design notes, not toolchain gotchas (those live
 in [`development/cyrius-quirks.md`](development/cyrius-quirks.md)). No numbered
@@ -80,12 +83,13 @@ notes earned yet.
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `state.md` | 2026-12-24 | ✅ Fresh | Refreshed every release (2.13.1: pin 6.7.24, the 6.7.21 floor, fold versions, lock, footprint, counts, the patra in-flight row dropped. 2.13.0: counts, footprint re-measured, the PostgreSQL in-flight row dropped. 2.12.4: patra-queue 88 → 101, CI total 1,590, the 2.12.3 bench row listed. 2.12.3: the aarch64 row names the pinned qemu, the qemu-8.2.2 row dropped from In-flight. 2.12.2: the aarch64 and agnos rows say what CI covers; both lane rows dropped from In-flight, the qemu-8.2.2 row added. 2.12.1: pin 6.7.18, fold versions, lock, footprint, counts). In-flight table holds open items only, each pointing at its roadmap target; footprint and lockfile history condensed |
+| `state.md` | 2026-12-29 | ✅ Fresh | Refreshed every release (2.13.2: the Windows row, the fifth bundle and suite, CI total 1,783, kiran as a consumer. 2.13.1: pin 6.7.24, the 6.7.21 floor, fold versions, lock, footprint, counts, the patra in-flight row dropped. 2.13.0: counts, footprint re-measured, the PostgreSQL in-flight row dropped. 2.12.4: patra-queue 88 → 101, CI total 1,590, the 2.12.3 bench row listed. 2.12.3: the aarch64 row names the pinned qemu, the qemu-8.2.2 row dropped from In-flight. 2.12.2: the aarch64 and agnos rows say what CI covers; both lane rows dropped from In-flight, the qemu-8.2.2 row added. 2.12.1: pin 6.7.18, fold versions, lock, footprint, counts). In-flight table holds open items only, each pointing at its roadmap target; footprint and lockfile history condensed |
 | `roadmap.md` | 2026-12-24 | ✅ Fresh | Forward-facing only, **pinned** release by release to 3.0.0: 2.14.0 WebSocket bridge, 2.15.0 QUIC, 2.16.0 shared-memory IPC (benchmark-gated), 3.0.0 removals, a P(-1) patch closing each line. 2.13.1 deleted three items it shipped or found fixed upstream: the map compaction at the ratelimit and heartbeat sites, patra's zeroed before-image, `chan_new`'s unchecked size. Nothing waits on upstream |
-| `dependency-watch.md` | 2026-12-24 | ✅ Fresh | The folds at the 6.7.24 pin (sigil 3.14.9, patra 1.17.3, sandhi 1.14.10, sakshi 2.7.1, bayan 1.11.7, which no majra bundle reaches any more); the module table's profiles re-derived from each bundle's includes; the nine sigil functions `src/` calls and sigil 3.14.9's own leaves; patra's `0600` files and its fixed before-image read; `ESYSXLAT` re-derived (83). Also: a lib/tls + sigil bullet for PostgreSQL (2.13.0), patra's locking contract (2.12.4) and what CI's run lane covers (2.12.2) |
+| `dependency-watch.md` | 2026-12-29 | ✅ Fresh | The relay profile in the matrix (2.13.2). The folds at the 6.7.24 pin (sigil 3.14.9, patra 1.17.3, sandhi 1.14.10, sakshi 2.7.1, bayan 1.11.7, which no majra bundle reaches any more); the module table's profiles re-derived from each bundle's includes; the nine sigil functions `src/` calls and sigil 3.14.9's own leaves; patra's `0600` files and its fixed before-image read; `ESYSXLAT` re-derived (83). Also: a lib/tls + sigil bullet for PostgreSQL (2.13.0), patra's locking contract (2.12.4) and what CI's run lane covers (2.12.2) |
 | `cyrius-quirks.md` | 2026-12-24 | ✅ Fresh | Header stamped 6.7.24 (#2, #7, #9, #10 re-measured, #13 re-read); #14 new at 2.13.1 (vec and map growth frees the outgrown buffer); #1 re-tensed (not seen on 6.x); #3 names the current job-key shape; #9's verify bullet names the CI run lane (2.12.2) |
 | `semver.md` | 2026-10-31 | ✅ Fresh | 2.13.0's additive API in the stability table; Promise, documented exceptions (four renames, three 2.6.9 signature changes, two 2.9.0 wire breaks), deprecations (bare `ERR_*`; `_metrics_arg3` / `_metrics_arg4` since 2.12.0); MAJOR line points at roadmap § 3.0.0 |
-| `threat-model.md` | 2026-12-24 | ✅ Fresh | A row for the queue file's mode, `0600` since 2.13.1. The PostgreSQL rows rewritten for SCRAM + TLS and the iteration cap (2.13.0), its injection row corrected (dollar-quoting since 2.8.1, not quote doubling); sigil version under the 6.7.24 pin. Audit history lists all five passes in order; nonce row carries the volume limits; the ratelimit row names the key cap and its ⚠ |
+| `threat-model.md` | 2026-12-29 | ✅ Fresh | The freshness gate covers five bundles (2.13.2). A row for the queue file's mode, `0600` since 2.13.1. The PostgreSQL rows rewritten for SCRAM + TLS and the iteration cap (2.13.0), its injection row corrected (dollar-quoting since 2.8.1, not quote doubling); sigil version under the 6.7.24 pin. Audit history lists all five passes in order; nonce row carries the volume limits; the ratelimit row names the key cap and its ⚠ |
+| `issues/archived/2026-12-28-kiran-no-bundle-compiles-for-windows.md` | 2026-12-29 | 📦 Frozen | Resolved at 2.13.2 (`dist/majra-relay.cyr`); the resolution says what kiran adopts and what Windows for the whole core would take |
 | `issues/archived/2026-09-26-agnosai-ratelimit-no-way-to-enforce-a-key-cap.md` | 2026-10-15 | 📦 Frozen | Resolved at 2.12.0 (`ratelimit_evict_to`); the resolution paragraph carries the §4 numbers and agnosai's one-line adoption |
 | `issues/archived/2026-08-10-pq-dequeue-…md` | 2026-08-11 | 📦 Frozen | Resolved at 2.6.2 |
 | `issues/archived/2026-09-14-raw-x86-syscall-numbers-aarch64.md` | 2026-09-15 | 📦 Frozen | Resolved at 2.7.3; its body is the measurement record |
@@ -99,7 +103,7 @@ repo.
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `testing.md` | 2026-12-24 | ✅ Fresh | Counts at 2.13.1 (1,677 CI + 47 live); the live setup configures scram-sha-256 + ssl like CI (2.13.0); pin stamps 6.7.24; the qemu-aarch64 recipe and its qemu floor (11.1.0 / 11.0.4: the 8.2.2 `EFAULT` race, 2.12.3), what CI's run lane covers and what its 25 loops can catch, and a new agnos cross-build section (2.12.2); `tests/test.sh` |
+| `testing.md` | 2026-12-29 | ✅ Fresh | Counts at 2.13.2 (1,783 CI + 47 live); the relay bundle under wine (2.13.2); the live setup configures scram-sha-256 + ssl like CI (2.13.0); pin stamps 6.7.24; the qemu-aarch64 recipe and its qemu floor (11.1.0 / 11.0.4: the 8.2.2 `EFAULT` race, 2.12.3), what CI's run lane covers and what its 25 loops can catch, and a new agnos cross-build section (2.12.2); `tests/test.sh` |
 | `migration-2.9.0.md` | 2026-09-15 | 📦 Frozen | The 2.9.0 consumer guide (two wire breaks, fail-closed `verify(se, 0)`); about that release |
 | `migration-2.6.9.md` | 2026-08-22 | 📦 Frozen | The 2.6.9 / 2.6.10 hardening guide |
 | `migration-ifran.md` | 2026-12-24 | 📦 Frozen | Consumer recipe at ifran's adoption point; ⚠ banner — not safe to copy against today's API. Its PostgreSQL ⚠ note, untrue since 2.13.0, names `pg_connect_tls` (2.13.1) |

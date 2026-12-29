@@ -5,6 +5,57 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.13.2] - 2026-12-29
+
+A fifth bundle, **`dist/majra-relay.cyr`**: the relay alone, and the first majra bundle that builds
+and runs on **Windows**. No `src/` file changes, no function is added, and the other four bundles
+differ only in the version stamp. **1,783 assertions** (core 205 · expanded 754 · backends 605 ·
+patra-queue 113 · relay bundle 106), plus 47 live.
+
+### Added
+
+- **`[lib.relay]` → `dist/majra-relay.cyr`**, asked for by kiran, whose multiplayer needs
+  `relay_new`, `relay_node_id` and `relay_broadcast` on Windows. It holds `error`, `counter`,
+  `envelope`, `namespace`, `metrics` and `relay`: 1,577 lines, a quarter of the core bundle.
+  - **Why the core bundle can't.** `queue`, `barrier` and `dag` call Linux's futex directly, so
+    every other bundle is refused on Windows (`undefined variable 'SYS_FUTEX'`).
+  - **What was left out.** `ratelimit`, `heartbeat`, `pubsub` and `transport` compile for Windows
+    too, but the relay uses none of them. With all four, a program that only broadcasts grows from
+    206,848 to 236,544 bytes on Windows. Adding a module later breaks nobody; taking one out would.
+  - **To use it**, name it in `modules`. Take one bundle per program: they share modules, and the
+    other four hold everything this one does.
+  - It needs cyrius 6.7.21 or newer, as the others do.
+
+### Tests
+
+- **`tests/test_relay_bundle.tcyr`, 106 assertions, on x86_64, aarch64 and Windows.** It includes
+  the shipped bundle rather than `src/`. It covers sending, every rule of `relay_receive`, eviction,
+  two nodes, two sending threads with a waiting reader, two receiving threads, and the clocks, ids,
+  topics and hooks underneath. 4,900 rounds of steady traffic leave the bump heap as it was.
+- **`tests/relay-targets.sh`** holds the bundle to its promise: it is what `src/` makes, no name is
+  undefined on any target, the suite builds without a warning, and each target prints what x86_64
+  prints, byte for byte. `tests/test.sh` runs it on the targets the machine can run.
+- **CI has a new job, "Relay bundle on Windows (wine)"**, which runs the suite 25 times. The aarch64
+  job does the same under qemu, the agnos and aarch64 cross-build gate covers the suite, and the
+  freshness gate and the release carry five bundles.
+
+### Verified
+
+- **The suite can fail.** Ten broken copies of the bundle, among them a send that waits for room, a
+  fan-out outside the lock, a borrowed sender name and an accepted replay, each fail it or hang it.
+  So does the gate: with `queue` in the profile, with a stale bundle, and without wine.
+- **Loops**, each run compared with the first: 200 native, 50 under qemu 11.2.0, 50 under wine 11.23,
+  and 25 under Ubuntu 24.04's wine 9.0, with the CI job's own steps in a container. None differed.
+- **As a dependency.** A program that names the bundle in `[deps.majra]` builds with no diagnostic for
+  the three targets and prints the same on each.
+- **CI's steps, run here from a clean copy of the tree**, all pass, the live suite's 47 included. Under
+  qemu, 25 runs of each suite are clean. On a machine with a load of 30 or so, the expanded and backends
+  suites failed 6 more runs on assertions about wall time, such as a limiter's checks within 100 ms.
+  Both suites compile to the same bytes as at 2.13.1, so that is not new.
+- `cyrius audit` reports fmt, lint, every suite and the benchmarks clean, and still exits 1 for its docs
+  stage: 352 functions without a comment, as at 2.13.1.
+- ⚠ **Wine is not Windows.** Nothing here has run on Windows itself.
+
 ## [2.13.1] - 2026-12-24
 
 The toolchain moves from cyrius 6.7.18 to **6.7.24**, and with it goes a **double free** that the

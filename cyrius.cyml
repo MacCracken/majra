@@ -98,6 +98,19 @@ modules = [
     "src/dag.cyr",
 ]
 
+# The bundle that also builds and runs on Windows: the relay without queue, barrier
+# and dag (futex) or ipc (Unix sockets). A module joins only if `--win` builds it
+# with nothing undefined; tests/relay-targets.sh holds it to that.
+[lib.relay]
+modules = [
+    "src/error.cyr",
+    "src/counter.cyr",
+    "src/envelope.cyr",
+    "src/namespace.cyr",
+    "src/metrics.cyr",
+    "src/relay.cyr",
+]
+
 # Load-bearing: auto-prepended by plain build/audit/bench and mirrored into dist/*.deps.
 # Folded modules (sigil, sakshi, …) go here — never as [deps.<name>] git blocks.
 # Why: docs/development/dependency-watch.md.

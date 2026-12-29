@@ -4,7 +4,7 @@
 
 Majra provides shared messaging primitives for the [AGNOS](https://github.com/MacCracken) ecosystem, eliminating duplicate pub/sub, queue, relay, and heartbeat implementations across [AgnosAI](https://github.com/MacCracken/agnosai), [ifran](https://github.com/MacCracken/ifran), [SecureYeoman](https://github.com/MacCracken/secureyeoman), and [daimon](https://github.com/MacCracken/daimon).
 
-**Written in [Cyrius](https://github.com/MacCracken/cyrius)** — compiles to a statically linked binary via `cyrius build`, for x86_64-Linux natively and for aarch64-Linux via `cyrius build --aarch64` (CI runs the four non-live suites under `qemu-aarch64` — see docs/development/state.md). Optional crypto surface (signed envelopes, encrypted IPC) pulls [sigil](https://github.com/MacCracken/sigil), a folded cyrius stdlib module — since majra 2.6.8 it is declared under `[deps].stdlib` and arrives with the toolchain snapshot rather than as a separate git dep. The core profile has no crypto surface at all, and majra declares **zero git dependencies**.
+**Written in [Cyrius](https://github.com/MacCracken/cyrius)** — compiles to a statically linked binary via `cyrius build`, for x86_64-Linux natively and for aarch64-Linux via `cyrius build --aarch64` (CI runs the non-live suites under `qemu-aarch64` — see docs/development/state.md). One bundle, `dist/majra-relay.cyr`, also builds and runs on Windows (`cyrius build --win`; CI runs its suite under wine). Optional crypto surface (signed envelopes, encrypted IPC) pulls [sigil](https://github.com/MacCracken/sigil), a folded cyrius stdlib module — since majra 2.6.8 it is declared under `[deps].stdlib` and arrives with the toolchain snapshot rather than as a separate git dep. The core profile has no crypto surface at all, and majra declares **zero git dependencies**.
 
 ## Modules
 
@@ -127,7 +127,7 @@ pg_save_workflow_def(conn, "wf-1", "my workflow", "[]");
 ## Architecture
 
 ```
-majra (v2.13.1, ~10,875 lines across 22 modules; 11,749 across 23 files counting the src/main.cyr self-test entry — see docs/development/state.md)
+majra (v2.13.2, ~10,875 lines across 22 modules; 11,749 across 23 files counting the src/main.cyr self-test entry — see docs/development/state.md)
 │
 │ ── Core ──────────────────────────────────────
 ├── error           Error codes + result helpers
@@ -183,14 +183,15 @@ cyrius build --no-deps src/main.cyr build/majra
 # Run core tests
 ./build/majra
 
-# Full test matrix — 1,677 assertions at 2.13.1.
+# Full test matrix — 1,783 assertions at 2.13.2.
 # Counts move every release; docs/development/state.md carries the current ones.
 cyrius build --no-deps tests/test_core.tcyr        build/test_core        && ./build/test_core
 cyrius build --no-deps tests/test_backends.tcyr    build/test_backends    && ./build/test_backends
 cyrius build --no-deps tests/test_patra_queue.tcyr build/test_patra_queue && ./build/test_patra_queue
+sh tests/relay-targets.sh   # the relay bundle on x86_64, aarch64 (qemu) and Windows (wine)
 
 # aarch64-Linux: cross-build any entry point the same way and run it under
-# qemu-aarch64 (full recipe in docs/guides/testing.md; CI runs the four suites
+# qemu-aarch64 (full recipe in docs/guides/testing.md; CI runs every suite
 # this way, 25x each)
 cyrius build --aarch64 --no-deps src/main.cyr build/majra_aarch64 && qemu-aarch64 ./build/majra_aarch64
 
@@ -204,11 +205,12 @@ cyrius build --no-deps tests/soak/soak_queue.cyr build/soak_queue && ./build/soa
 # (the syscall/network policy check is separate: cyrius deny src/main.cyr)
 cyrius audit
 
-# Regenerate all four distribution bundles (commit alongside src/ changes)
+# Regenerate all five distribution bundles (commit alongside src/ changes)
 cyrius distlib          # → dist/majra.cyr           (core engine, 15 modules)
 cyrius distlib signed   # → dist/majra-signed.cyr    (+ signed_envelope)
 cyrius distlib admin    # → dist/majra-admin.cyr     (+ admin endpoint)
 cyrius distlib backends # → dist/majra-backends.cyr  (everything: signed + admin + redis/pg/ws/encrypted IPC + patra_queue)
+cyrius distlib relay    # → dist/majra-relay.cyr    (the relay alone, 6 modules; Windows too)
 ```
 
 ## Using majra as a dependency
@@ -224,20 +226,25 @@ modules = ["dist/majra.cyr"]             # core engine only — lean, no crypto
 # modules = ["dist/majra-signed.cyr"]    # core + Ed25519-signed envelopes (pulls sigil)
 # modules = ["dist/majra-admin.cyr"]     # core + HTTP admin/metrics endpoint
 # modules = ["dist/majra-backends.cyr"]  # everything: signed + admin + redis/pg/ws/encrypted IPC/patra_queue
+# or the smaller one, the only one for Windows:
+# modules = ["dist/majra-relay.cyr"]     # relay + what it stands on (error, counter, envelope, namespace, metrics)
 ```
 
-`cyrius deps` resolves the tag and copies the chosen bundle into `lib/` under its own name — `lib/majra.cyr`, `lib/majra-signed.cyr`, `lib/majra-admin.cyr` or `lib/majra-backends.cyr`. A plain `cyrius build` prepends it (and the sidecar leaves) to your entry point automatically; an entry point built with `--no-deps` `include`s it by hand.
+`cyrius deps` resolves the tag and copies the chosen bundle into `lib/` under its own name — `lib/majra.cyr`, `lib/majra-signed.cyr`, `lib/majra-admin.cyr`, `lib/majra-backends.cyr` or `lib/majra-relay.cyr`. A plain `cyrius build` prepends it (and the sidecar leaves) to your entry point automatically; an entry point built with `--no-deps` `include`s it by hand.
 
-Each bundle opens with a compile-verified `# Requires` block — one `include "lib/<leaf>.cyr"` per leaf of its `.deps` sidecar — so it is raw-includable: hand-included under `--no-deps`, it needs those leaves in your `lib/` (a `cyrius lib sync --full` provides them) and nothing else. Since cyrius 6.6.18 a sidecar names only the leaves nothing else in the bundle includes; the folded modules (sigil, sandhi, patra) pull their own. At 2.13.1 (cyrius 6.7.24) each bundle was built by a clean consumer that includes nothing but the bundle — 0 undefined on x86_64, aarch64 and agnos:
+Take one bundle, never two: they share modules, so two in one program declare the same functions twice. The core bundle and the three richer ones hold everything the relay bundle does, so a program that outgrows it changes that one line. They do not compile for Windows, where `queue`, `barrier` and `dag` have no futex to wait on and `ipc` has no Unix sockets.
 
-| Profile | `.deps` sidecar at 2.13.1 |
+Each bundle opens with a compile-verified `# Requires` block — one `include "lib/<leaf>.cyr"` per leaf of its `.deps` sidecar — so it is raw-includable: hand-included under `--no-deps`, it needs those leaves in your `lib/` (a `cyrius lib sync --full` provides them) and nothing else. Since cyrius 6.6.18 a sidecar names only the leaves nothing else in the bundle includes; the folded modules (sigil, sandhi, patra) pull their own. At 2.13.1 (cyrius 6.7.24) the first four were built by a clean consumer that includes nothing but the bundle — 0 undefined on x86_64, aarch64 and agnos; at 2.13.2 so was the relay bundle, on those three and on Windows:
+
+| Profile | `.deps` sidecar at 2.13.2 |
 |---|---|
 | `majra` (core) | 13 leaves — `syscalls`, `str`, `result`, `freelist`, `sync`, `atomic`, `hashmap`, `fnptr`, `vec`, `chrono`, `string`, `fmt`, `thread` (`freelist` brings `alloc` itself) |
 | `majra-signed` | 15 — core's 13 + `ct`, `sigil` |
 | `majra-admin` | 2 — `sandhi`, `syscalls` (sandhi brings `net`, `tls`, `sigil`, … itself) |
 | `majra-backends` | 3 — `sandhi`, `patra`, `syscalls` |
+| `majra-relay` | 12 — core's 13 without `fmt` |
 
-> **Toolchain floor (measured at 2.13.1): cyrius 6.7.21, for every profile.** majra takes its freelist `Allocator` from the stdlib's `fl_allocator()`, which 6.7.21 added in the same release that made vec and map growth give the outgrown buffer back. The core and backends bundles build with 0 undefined on 6.7.21, 6.7.22, 6.7.23 and 6.7.24 for x86_64, aarch64 and agnos, and there run a key-cap trim, a node listing and a durable-queue round trip. On 6.7.20 and older a program that reaches a heartbeat sweep or listing, a barrier set, a workflow, a Redis array or a PostgreSQL row is refused at build (`undefined function 'fl_allocator'`).
+> **Toolchain floor (measured at 2.13.1): cyrius 6.7.21, for every profile.** majra takes its freelist `Allocator` from the stdlib's `fl_allocator()`, which 6.7.21 added in the same release that made vec and map growth give the outgrown buffer back. The core and backends bundles build with 0 undefined on 6.7.21, 6.7.22, 6.7.23 and 6.7.24 for x86_64, aarch64 and agnos, and there run a key-cap trim, a node listing and a durable-queue round trip. On 6.7.20 and older a program that reaches a heartbeat sweep or listing, a barrier set, a workflow, a Redis array or a PostgreSQL row is refused at build (`undefined function 'fl_allocator'`). The relay bundle has the same floor (2.13.2): nothing undefined on 6.7.21 through 6.7.24, for Linux and Windows.
 >
 > ⚠ **majra 2.9.0 through 2.13.0 must not be built on cyrius 6.7.21 or newer.** Those releases free the outgrown buffer themselves, so it is freed twice and two later allocations share one block. Take 2.13.1 together with the pin.
 
@@ -255,13 +262,14 @@ There is no separate sigil profile to pull for a `signed`-only consumer: sigil r
 | **sutra** | heartbeat, fleet, dag |
 | **stiva** | dag, heartbeat, ipc |
 | **ifran** | queue, pubsub, heartbeat, fleet |
+| **kiran** | relay (its multiplayer, in the port under way; the relay bundle, on Windows too) |
 | **secureyeoman** | pubsub, ratelimit, heartbeat, queue, dag, namespace, relay, ipc_encrypted (per docs/guides/migration-secureyeoman.md) |
 
 ## Ported from Rust
 
 Majra was originally a Rust library (v1.0.4, ~13,000 lines). It was ported to Cyrius via `cyrius port`, re-implementing all modules from scratch.
 
-| Metric | Rust v1.0.4 | Cyrius v2.13.1 |
+| Metric | Rust v1.0.4 | Cyrius v2.13.2 |
 |--------|-------------|---------------|
 | Source lines | 12,969 | 11,749 (all of `src/`, incl. the 874-line `src/main.cyr` test entry; 10,875 in the 22 modules — much of the growth since the port is rationale comments from five hardening passes) |
 | Modules | 22 | 22 (QUIC transport not ported yet — pinned to 2.15.0; see roadmap § 2.15.0) |

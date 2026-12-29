@@ -6,7 +6,7 @@ is a `.cyr` file included via `include` directives in dependency order.
 ## Module Map
 
 ```
-majra (v2.13.1, ~10,875 lines across 22 modules; state.md's `src/` total of 11,749 lines / 23 files also counts the 874-line src/main.cyr self-test entry)
+majra (v2.13.2, ~10,875 lines across 22 modules; state.md's `src/` total of 11,749 lines / 23 files also counts the 874-line src/main.cyr self-test entry)
 │
 │ ── Core (always included) ────────────────────
 ├── error           Error codes (enum) + result helpers
@@ -54,7 +54,7 @@ majra (v2.13.1, ~10,875 lines across 22 modules; state.md's `src/` total of 11,7
 
 ## Distribution profiles
 
-Four bundles are produced by `cyrius distlib`. Consumers pick the smallest profile that covers their needs:
+Five bundles are produced by `cyrius distlib`. Consumers pick the smallest profile that covers their needs, and only one: the bundles share modules.
 
 | Bundle                    | Profile           | Modules            | Needs sigil? | Consumer use-case |
 |---------------------------|-------------------|--------------------|--------------|-------------------|
@@ -62,6 +62,9 @@ Four bundles are produced by `cyrius distlib`. Consumers pick the smallest profi
 | `dist/majra-signed.cyr`   | `[lib.signed]`    | 15 core + `signed_envelope` | **yes** | Cross-node integrity via Ed25519 signatures |
 | `dist/majra-admin.cyr`    | `[lib.admin]`     | 15 core + `admin`  | no  | Operator-facing HTTP observability endpoint |
 | `dist/majra-backends.cyr` | `[lib.backends]`  | 15 core + signed + admin + 4 network modules (ipc_encrypted, ws, redis_backend, postgres_backend) + patra_queue (durable, file-backed) | **yes** | Full cross-process distribution with durability |
+| `dist/majra-relay.cyr`    | `[lib.relay]`     | 6 of the core's: error, counter, envelope, namespace, metrics, relay | no  | The relay alone, and the only bundle for Windows |
+
+**Targets.** Every bundle builds for Linux x86_64 and aarch64 (both run in CI) and links for agnos. Only the relay bundle builds for Windows, where CI runs it under wine: `queue`, `barrier` and `dag` call Linux's futex directly, `fleet` needs `queue`, and `ipc` needs Unix sockets. `ratelimit`, `heartbeat`, `pubsub` and `transport` compile for Windows as they are, but the relay does not use them and no consumer has asked for them there.
 
 "Needs sigil?" means majra's own code calls into it. Since cyrius 6.6.18 each `.deps` sidecar is computed from what its bundle actually includes rather than mirroring `[deps].stdlib`, so only the signed sidecar names `sigil`; the admin and backends sidecars name `sandhi`, which reaches it (sandhi → tls), and the core sidecar does not name it at all. The per-profile leaf lists are in the README's *Using majra as a dependency*.
 

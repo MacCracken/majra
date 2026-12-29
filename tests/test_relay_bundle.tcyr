@@ -1,0 +1,502 @@
+# tests/test_relay_bundle.tcyr — dist/majra-relay.cyr on every target it promises
+#
+# The one suite that includes a BUNDLE instead of src/: what a consumer gets is
+# what is tested, and its own `# Requires` block has to be enough to compile it.
+# tests/relay-targets.sh builds it for x86_64 Linux, aarch64 and Windows and
+# compares the three outputs byte for byte, so nothing printed here may depend
+# on the target, the clock or the thread schedule.
+
+include "dist/majra-relay.cyr"
+include "lib/assert.cyr"
+
+# The offsets of RelayMessage and RelayStats, from src/relay.cyr.
+enum RbOff {
+    RB_SEQ = 0;
+    RB_FROM = 8;
+    RB_TO = 16;
+    RB_TOPIC = 24;
+    RB_PAYLOAD = 32;
+    RB_CORRELATION = 48;
+    RB_IS_REPLY = 56;
+    RB_SENT = 0;
+    RB_RECEIVED = 8;
+    RB_DUPLICATES = 16;
+    RB_EVICTED = 24;
+    RB_TABLE = 32;
+    RB_GAPS = 40;
+}
+
+# One field of a relay's stats, the block released.
+fn _stat(r, off) {
+    var s = relay_stats(r);
+    var v = load64(s + off);
+    relay_stats_free(s);
+    return v;
+}
+
+# Hand `r` a message as if it had just arrived, and give the caller's reference
+# back. 1 when the relay accepted it.
+fn _arrive(r, seq, from, to) {
+    var m = relay_msg_new(seq, from, to, "t", 0);
+    var got = relay_receive(r, m);
+    relay_msg_release(m);
+    if (got == 0) { return 0; }
+    return 1;
+}
+
+# Drain `ch`, releasing each message. Returns how many there were.
+fn _drain(ch) {
+    var n = 0;
+    while (1) {
+        var m = chan_try_recv(ch);
+        if (m == 0) { break; }
+        relay_msg_release(m);
+        n = n + 1;
+    }
+    return n;
+}
+
+# --- Sending -----------------------------------------------------------------
+
+# kiran's three calls, with nobody subscribed: its multiplayer state makes a
+# relay, reads its id back and returns the sequence number of a broadcast.
+fn test_broadcast_without_subscribers() {
+    var r = relay_new("peer-1");
+    assert(r != 0, "relay_new returns a relay");
+    assert_streq(relay_node_id(r), "peer-1", "relay_node_id is the id it was made with");
+    assert_eq(relay_broadcast(r, "game.state", 0), 1, "the first broadcast is sequence 1");
+    assert_eq(relay_broadcast(r, "game.state", 0), 2, "the second is 2");
+    assert_eq(relay_send(r, "peer-2", "game.state", 0), 3, "a direct send takes the next number");
+    assert_eq(_stat(r, RB_SENT), 3, "all three are counted as sent");
+    assert_eq(_stat(r, RB_RECEIVED), 0, "and none as received");
+    println("  broadcast_without_subscribers: ok");
+}
+
+# Every field a subscriber reads, and who has to free the message.
+fn test_subscriber_gets_the_message() {
+    var r = relay_new("peer-1");
+    var ch = relay_subscribe(r);
+    assert(ch != 0, "relay_subscribe returns a channel");
+    assert_eq(relay_subscriber_count(r), 1, "one subscriber");
+
+    relay_broadcast(r, "game.state", 4242);
+    relay_send(r, "peer-2", "chat", 77);
+
+    var m = chan_recv(ch);
+    assert_eq(load64(m + RB_SEQ), 1, "the broadcast comes first");
+    assert_streq(load64(m + RB_FROM), "peer-1", "from this node");
+    assert_eq(load64(m + RB_TO), 0, "with no target");
+    assert_streq(load64(m + RB_TOPIC), "game.state", "under its topic");
+    assert_eq(load64(m + RB_PAYLOAD), 4242, "with its payload");
+    assert_eq(load64(m + RB_CORRELATION), 0, "no correlation id");
+    assert_eq(load64(m + RB_IS_REPLY), 0, "and not a reply");
+    assert_eq(relay_msg_refcount(m), 1, "the subscriber holds the only reference");
+    assert_eq(relay_msg_release(m), 0, "whose release frees it");
+
+    m = chan_recv(ch);
+    assert_eq(load64(m + RB_SEQ), 2, "the direct message comes second");
+    assert_streq(load64(m + RB_TO), "peer-2", "with its target");
+    assert_eq(load64(m + RB_PAYLOAD), 77, "and its payload");
+    relay_msg_release(m);
+    assert_eq(chan_try_recv(ch), 0, "and nothing else arrives");
+    println("  subscriber_gets_the_message: ok");
+}
+
+# A subscriber that stops reading costs itself messages, never the sender: the
+# broadcast below would hang for good on a send that waits for room.
+fn test_full_subscriber_does_not_block() {
+    var r = relay_with_capacity("peer-1", 2);
+    assert_eq(relay_capacity(r), 2, "the capacity asked for");
+    assert_eq(relay_capacity(relay_new("d")), 256, "256 when none is");
+    var slow = relay_subscribe(r);
+    var quick = relay_subscribe(r);
+
+    relay_broadcast(r, "t", 0);
+    relay_broadcast(r, "t", 0);
+    assert_eq(_drain(quick), 2, "both took the first two");
+    assert_eq(relay_broadcast(r, "t", 0), 3, "a third returns though one is full");
+    var m = chan_try_recv(quick);
+    assert_eq(load64(m + RB_SEQ), 3, "the one that reads gets it");
+    assert_eq(relay_msg_refcount(m), 1, "the full one left no reference behind");
+    relay_msg_release(m);
+    assert_eq(_drain(slow), 2, "the full one keeps the two it had");
+    println("  full_subscriber_does_not_block: ok");
+}
+
+# The two ways out: relay_unsubscribe at once, a closed channel at the next message.
+fn test_leaving_the_fan_out() {
+    var r = relay_new("peer-1");
+    var a = relay_subscribe(r);
+    var b = relay_subscribe(r);
+    var c = relay_subscribe(r);
+
+    relay_broadcast(r, "t", 0);
+    assert_eq(relay_unsubscribe(r, a), 1, "unsubscribe finds the channel");
+    assert_eq(relay_unsubscribe(r, a), 0, "once");
+    assert_eq(relay_subscriber_count(r), 2, "two are left");
+    relay_broadcast(r, "t", 0);
+    assert_eq(_drain(a), 1, "the one that left has only what came before");
+    chan_close(a);
+    chan_free(a);
+
+    chan_close(b);
+    relay_broadcast(r, "t", 0);
+    assert_eq(relay_subscriber_count(r), 1, "a closed channel leaves at the next message");
+    assert_eq(_drain(c), 3, "and the last subscriber missed nothing");
+    println("  leaving_the_fan_out: ok");
+}
+
+# --- Receiving ---------------------------------------------------------------
+
+# Each reason relay_receive has to accept a message or refuse it.
+fn test_receive_accepts_and_refuses() {
+    var r = relay_new("peer-1");
+    assert_eq(_arrive(r, 1, "peer-2", 0), 1, "a broadcast is accepted");
+    assert_eq(_arrive(r, 2, "peer-2", "peer-1"), 1, "so is one addressed here");
+    assert_eq(_arrive(r, 3, "peer-2", ""), 1, "an empty target is a broadcast");
+    assert_eq(_arrive(r, 4, "peer-2", "peer-3"), 0, "one for another node is not ours");
+    assert_eq(_arrive(r, 1, "peer-1", 0), 0, "nor is our own coming back");
+    assert_eq(_arrive(r, 1, 0, 0), 0, "nor one with no sender");
+    assert_eq(_arrive(r, 3, "peer-2", 0), 0, "a repeat is dropped");
+    assert_eq(_arrive(r, 1, "peer-2", 0), 0, "and so is an older one");
+    assert_eq(_stat(r, RB_RECEIVED), 3, "three were received");
+    assert_eq(_stat(r, RB_DUPLICATES), 2, "two were duplicates");
+    assert_eq(_stat(r, RB_GAPS), 0, "nothing was missing");
+    println("  receive_accepts_and_refuses: ok");
+}
+
+# relay_receive_ex also says whether the message was for everybody.
+fn test_receive_ex_tells_broadcast_from_direct() {
+    var r = relay_new("peer-1");
+    var m = relay_msg_new(1, "peer-2", 0, "t", 5);
+    var inc = relay_receive_ex(r, m);
+    assert(inc != 0, "a broadcast comes back");
+    assert_eq(incoming_is_broadcast(inc), 1, "marked as one");
+    assert(incoming_msg(inc) == m, "carrying the message itself");
+    incoming_msg_free(inc);
+    relay_msg_release(m);
+
+    m = relay_msg_new(2, "peer-2", "peer-1", "t", 5);
+    inc = relay_receive_ex(r, m);
+    assert(inc != 0, "a direct message comes back");
+    assert_eq(incoming_is_broadcast(inc), 0, "and is not marked");
+    incoming_msg_free(inc);
+    assert_eq(relay_receive_ex(r, m), 0, "the same one again does not");
+    relay_msg_release(m);
+    println("  receive_ex_tells_broadcast_from_direct: ok");
+}
+
+# A lost message is counted, never waited for.
+fn test_gaps_and_last_seq() {
+    var r = relay_new("peer-1");
+    assert_eq(relay_last_seq(r, "peer-2"), 0 - 1, "an unknown sender has no last sequence");
+    _arrive(r, 1, "peer-2", 0);
+    _arrive(r, 2, "peer-2", 0);
+    assert_eq(_stat(r, RB_GAPS), 0, "1, 2 has no gap");
+    assert_eq(_arrive(r, 5, "peer-2", 0), 1, "5 is delivered all the same");
+    assert_eq(_stat(r, RB_GAPS), 1, "and counted as a gap");
+    assert_eq(relay_last_seq(r, "peer-2"), 5, "the last sequence is 5");
+    _arrive(r, 9, "peer-3", 0);
+    assert_eq(_stat(r, RB_GAPS), 2, "a sender that starts at 9 is a gap too");
+    assert_eq(relay_dedup_table_size(r), 2, "two senders are known");
+    println("  gaps_and_last_seq: ok");
+}
+
+# The way kiran's peers use it: what one node sends, another receives, and the
+# second node's own subscriber sees it.
+fn test_two_nodes() {
+    var a = relay_new("peer-a");
+    var b = relay_new("peer-b");
+    var wire = relay_subscribe(a);
+    var inbox = relay_subscribe(b);
+    var other = relay_new("peer-c");
+
+    relay_broadcast(a, "game.state", 10);
+    relay_send(a, "peer-b", "input", 20);
+    relay_send(a, "peer-c", "input", 30);
+
+    var at_b = 0;
+    var at_c = 0;
+    var i = 0;
+    while (i < 3) {
+        var m = chan_recv(wire);
+        if (relay_receive(b, m) != 0) { at_b = at_b + load64(m + RB_PAYLOAD); }
+        if (relay_receive(other, m) != 0) { at_c = at_c + load64(m + RB_PAYLOAD); }
+        relay_msg_release(m);
+        i = i + 1;
+    }
+    assert_eq(at_b, 30, "peer-b takes the broadcast and its own message");
+    assert_eq(at_c, 40, "peer-c takes the broadcast and its own message");
+
+    var m1 = chan_recv(inbox);
+    assert_eq(load64(m1 + RB_PAYLOAD), 10, "peer-b's subscriber reads the broadcast");
+    assert_streq(load64(m1 + RB_FROM), "peer-a", "still from peer-a");
+    assert_eq(relay_msg_release(m1), 0, "and is its last reader");
+    var m2 = chan_recv(inbox);
+    assert_eq(load64(m2 + RB_PAYLOAD), 20, "then the direct message");
+    relay_msg_release(m2);
+    println("  two_nodes: ok");
+}
+
+# The table is keyed on a copy: a receiver that decodes every frame into one
+# buffer must not change who has been seen.
+fn test_sender_name_is_copied() {
+    var r = relay_new("peer-1");
+    var buf = fl_alloc(8);
+    memcpy(buf, "node-a", 7);
+    assert_eq(_arrive(r, 1, buf, 0), 1, "node-a's first message");
+    memcpy(buf, "node-b", 7);
+    assert_eq(_arrive(r, 1, buf, 0), 1, "node-b's, from the same buffer");
+    memcpy(buf, "node-a", 7);
+    assert_eq(_arrive(r, 1, buf, 0), 0, "node-a's again is a repeat");
+    assert_eq(relay_dedup_table_size(r), 2, "two senders are known");
+    fl_free(buf);
+    println("  sender_name_is_copied: ok");
+}
+
+# The two limits on the table of senders: how many, and for how long.
+fn test_forgetting_senders() {
+    var r = relay_new("peer-1");
+    relay_set_max_dedup(r, 4);
+    var i = 0;
+    while (i < 20) {
+        var name = fl_alloc(8);
+        memcpy(name, "node-?", 7);
+        store8(name + 5, 97 + i);
+        _arrive(r, 1, name, 0);
+        fl_free(name);
+        i = i + 1;
+    }
+    assert_eq(relay_dedup_table_size(r), 4, "a bound of 4 keeps 4 senders");
+    assert_eq(_stat(r, RB_EVICTED), 16, "and forgets 16 of 20");
+    assert_eq(relay_last_seq(r, "node-t"), 1, "the newest is kept");
+
+    # 30 ms is above the coarsest tick of any clock read here (Windows: 16 ms).
+    assert_eq(relay_evict_stale_dedup(r, 3600000000000), 0, "nobody has been idle for an hour");
+    _majra_sleep_ns(30000000);
+    assert_eq(relay_evict_stale_dedup(r, 1000000), 4, "all have been for a millisecond");
+    assert_eq(relay_dedup_table_size(r), 0, "the table is empty");
+    assert_eq(_arrive(r, 1, "node-t", 0), 1, "a forgotten sender starts again");
+    println("  forgetting_senders: ok");
+}
+
+# --- Threads -----------------------------------------------------------------
+
+var _rb_relay = 0;
+var _rb_chan = 0;
+var _rb_go = 0;
+var _rb_each = 500;
+var _rb_sum = 0;
+var _rb_got = 0;
+var _rb_unordered = 0;
+var _rb_accepted = 0;
+
+fn _rb_send_worker(arg) {
+    while (atomic_load(&_rb_go) == 0) { }
+    var i = 0;
+    while (i < _rb_each) {
+        relay_broadcast(_rb_relay, "t", arg);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Started before anything is sent, so its first chan_recv has to wait. Ends when
+# the channel is closed and empty.
+fn _rb_recv_worker(arg) {
+    var last = 0;
+    while (1) {
+        var m = chan_recv(_rb_chan);
+        if (m == 0) { break; }
+        var seq = load64(m);
+        if (seq != last + 1) { _rb_unordered = _rb_unordered + 1; }
+        last = seq;
+        _rb_sum = _rb_sum + seq;
+        _rb_got = _rb_got + 1;
+        relay_msg_release(m);
+    }
+    return 0;
+}
+
+# 1,000 messages from two threads reach a third in sequence, none lost or doubled.
+fn test_two_senders_one_waiting_reader() {
+    _rb_relay = relay_with_capacity("peer-1", 1024);
+    _rb_chan = relay_subscribe(_rb_relay);
+    atomic_store(&_rb_go, 0);
+    var reader = thread_create(&_rb_recv_worker, 0);
+    var s1 = thread_create(&_rb_send_worker, 1);
+    var s2 = thread_create(&_rb_send_worker, 2);
+    assert(reader != 0 && s1 != 0 && s2 != 0, "three threads start");
+    _majra_sleep_ns(20000000);
+    atomic_store(&_rb_go, 1);
+    thread_join(s1);
+    thread_join(s2);
+    relay_unsubscribe(_rb_relay, _rb_chan);
+    chan_close(_rb_chan);
+    thread_join(reader);
+
+    assert_eq(_rb_got, 1000, "every message of both arrives");
+    assert_eq(_rb_sum, 500500, "the sequence numbers are 1 to 1000");
+    assert_eq(_rb_unordered, 0, "in order");
+    assert_eq(_stat(_rb_relay, RB_SENT), 1000, "and all are counted");
+    println("  two_senders_one_waiting_reader: ok");
+}
+
+# Two threads offer the same 400 messages, each in order. Whichever is behind
+# offers a repeat, so exactly one of the two is accepted every time.
+fn _rb_receive_worker(arg) {
+    while (atomic_load(&_rb_go) == 0) { }
+    var i = 1;
+    while (i <= 400) {
+        if (_arrive(_rb_relay, i, "peer-2", 0) == 1) { atomic_fetch_add(&_rb_accepted, 1); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# relay_receive from two threads at once: see _rb_receive_worker.
+fn test_two_receivers_of_one_stream() {
+    _rb_relay = relay_with_capacity("peer-1", 1024);
+    var inbox = relay_subscribe(_rb_relay);
+    atomic_store(&_rb_go, 0);
+    var t1 = thread_create(&_rb_receive_worker, 0);
+    var t2 = thread_create(&_rb_receive_worker, 0);
+    assert(t1 != 0 && t2 != 0, "two threads start");
+    atomic_store(&_rb_go, 1);
+    thread_join(t1);
+    thread_join(t2);
+    assert_eq(_rb_accepted, 400, "each message is accepted once");
+    assert_eq(_stat(_rb_relay, RB_DUPLICATES), 400, "and dropped once");
+    assert_eq(_stat(_rb_relay, RB_GAPS), 0, "with no gap");
+    assert_eq(relay_last_seq(_rb_relay, "peer-2"), 400, "up to the last");
+    assert_eq(_drain(inbox), 400, "the subscriber reads each once");
+    println("  two_receivers_of_one_stream: ok");
+}
+
+# --- What the relay stands on ------------------------------------------------
+
+# The clocks, the sleep and the random ids come from the target's own system calls.
+fn test_clocks_and_ids() {
+    # 2025-01-01 and 2100-01-01: a wall clock, not a count since boot.
+    var m = relay_msg_new(1, "a", 0, "t", 0);
+    var ts = relay_msg_timestamp(m);
+    assert(ts > 1735689600000000000 && ts < 4102444800000000000, "a message carries the wall clock");
+    relay_msg_release(m);
+
+    var t0 = time_now_ns();
+    _majra_sleep_ns(30000000);
+    assert(time_now_ns() - t0 >= 30000000, "a sleep of 30 ms lasts at least that");
+
+    var e1 = envelope_new("a", TARGET_BROADCAST, 0, 7);
+    var e2 = envelope_new("a", TARGET_NODE, "b", 8);
+    assert(envelope_id_hi(e1) != 0 && envelope_id_lo(e1) != 0, "an envelope has a random id");
+    assert(envelope_id_lo(e1) != envelope_id_lo(e2), "another one for each");
+    assert_eq((envelope_id_hi(e1) >> 12) & 15, 4, "a version 4 UUID");
+    assert(envelope_is_broadcast(e1) == 1 && envelope_is_node(e2) == 1, "the target kinds");
+    assert_eq(envelope_payload(e2), 8, "and the payload");
+    fl_free(e1);
+    fl_free(e2);
+    println("  clocks_and_ids: ok");
+}
+
+# A topic made by namespace.cyr is sent as it is and can be taken apart again.
+fn test_namespaced_topic() {
+    var ns = namespace_new("game");
+    var topic = namespace_topic(ns, "state");
+    var r = relay_new("peer-1");
+    var ch = relay_subscribe(r);
+    relay_broadcast(r, str_data(topic), 0);
+    var m = chan_recv(ch);
+    assert_streq(load64(m + RB_TOPIC), "game/state", "a namespaced topic goes through");
+    relay_msg_release(m);
+    var bare = namespace_strip_topic(ns, topic);
+    assert_streq(str_data(bare), "state", "and comes apart again");
+    assert_eq(namespace_new("a/b"), 0, "a prefix with a delimiter is refused");
+    namespace_str_free(bare);
+    namespace_str_free(topic);
+    namespace_str_free(ns);
+    println("  namespaced_topic: ok");
+}
+
+var _rb_hook_from = 0;
+var _rb_hook_seq = 0;
+fn _rb_on_sent(from, seq) {
+    _rb_hook_from = from;
+    _rb_hook_seq = seq;
+    return 0;
+}
+
+# The metrics hooks go through function pointers; an error carries code and message.
+fn test_hooks_and_errors() {
+    var vt = noop_metrics();
+    metrics_relay_sent(vt, "peer-1", 3);
+    assert_eq(_rb_hook_seq, 0, "the empty hooks do nothing");
+    store64(vt + 96, &_rb_on_sent);
+    metrics_relay_sent(vt, "peer-1", 3);
+    assert_streq(_rb_hook_from, "peer-1", "a hook gets its first argument");
+    assert_eq(_rb_hook_seq, 3, "and its second");
+    metrics_heartbeat_transition(vt, "peer-1", 0, 1);
+    metrics_workflow_step_finished(vt, "w", "s", 1, 2);
+    fl_free(vt);
+
+    var t, v = majra_err(MAJRA_ERR_RELAY, str_from("no route"));
+    assert_eq(is_err_result(t), 1, "majra_err is an error");
+    assert_eq(v, MAJRA_ERR_RELAY, "with its code");
+    assert_streq(err_name(MAJRA_ERR_RELAY), "relay", "that has a name");
+    assert_eq(str_len(get_err_msg()), 8, "and its message");
+    println("  hooks_and_errors: ok");
+}
+
+# A game broadcasts every tick for hours. Once warm, a round of send, receive
+# and release takes nothing from the heap that never gives back.
+fn test_steady_traffic_keeps_no_memory() {
+    var a = relay_new("peer-a");
+    var b = relay_new("peer-b");
+    var wire = relay_subscribe(a);
+    var inbox = relay_subscribe(b);
+    var before = 0;
+    var i = 0;
+    while (i < 5000) {
+        if (i == 100) { before = alloc_used(); }
+        relay_broadcast(a, "t", i);
+        var m = chan_recv(wire);
+        relay_receive(b, m);
+        relay_msg_release(m);
+        relay_msg_release(chan_recv(inbox));
+        i = i + 1;
+    }
+    assert_eq(alloc_used() - before, 0, "4,900 rounds leave the bump heap as it was");
+    assert_eq(_stat(b, RB_RECEIVED), 5000, "and every one arrived");
+    println("  steady_traffic_keeps_no_memory: ok");
+}
+
+# Runs every test above, in order; the failure count is the exit code.
+fn main() {
+    alloc_init();
+    println("=== majra relay bundle ===");
+
+    test_broadcast_without_subscribers();
+    test_subscriber_gets_the_message();
+    test_full_subscriber_does_not_block();
+    test_leaving_the_fan_out();
+
+    test_receive_accepts_and_refuses();
+    test_receive_ex_tells_broadcast_from_direct();
+    test_gaps_and_last_seq();
+    test_two_nodes();
+    test_sender_name_is_copied();
+    test_forgetting_senders();
+
+    test_two_senders_one_waiting_reader();
+    test_two_receivers_of_one_stream();
+
+    test_clocks_and_ids();
+    test_namespaced_topic();
+    test_hooks_and_errors();
+    test_steady_traffic_keeps_no_memory();
+
+    return assert_summary();
+}
+
+var r = main();
+sys_exit_group(r);

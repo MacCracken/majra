@@ -1,6 +1,18 @@
-# No bundle compiles for Windows, though most modules do — kiran needs the relay there
+# No bundle compiles for Windows, though most modules do — kiran needs the relay there — RESOLVED
 
-**Status:** 🟡 **OPEN**
+**Status:** ✅ **RESOLVED in majra 2.13.2** (2026-12-29, pin 6.7.24). Was 🟡 **OPEN**.
+**Resolution:** §2's option 1. `[lib.relay]` makes `dist/majra-relay.cyr` from `error`, `counter`, `envelope`, `namespace`, `metrics` and `relay`; no
+source file changed. §4 holds: a program that depends on the bundle builds with `cyrius build --win` without a diagnostic and runs, and `distlib` warns of no
+undefined name for it. `ratelimit`, `heartbeat`, `pubsub` and `transport` stayed out: they compile for Windows, but the relay uses none of them, and a module can
+be added later without breaking anybody. The calls that receive messages were checked too. `tests/test_relay_bundle.tcyr` (106 assertions) prints the same on
+x86_64, aarch64 under qemu and Windows under wine, and CI keeps it so. It has not run on Windows itself. **Adoption in kiran:** in its phase 9.1,
+`modules = ["dist/majra-relay.cyr"]` under `[deps.majra]` at tag 2.13.2, for every target; `kiran_net_relay` and `kiran_net_broadcast_via_relay` then need no
+Windows answer of their own.
+**Option 2 is not done and nobody has asked for it.** Read from the code at 2.13.2, it would take: (1) two functions of majra's own, "wait while this cell has
+this value" and "wake one / wake all", in place of the six futex calls, with `WaitOnAddress`, `WakeByAddressSingle` and `WakeByAddressAll` on Windows. All six
+sites already re-check their condition in a loop, as their agnos branches show, so a wake-up too many is harmless. The wait has to compare 4 bytes, as the
+futex does: `queue` keeps its count of waiters in the other half of the same word. (2) For `ipc`, a Windows branch that answers with an error, since the stdlib
+has no Unix sockets there; `fleet` needs only `queue`. (3) The expanded suite on Windows without its IPC tests, and the core bundle in the wine job.
 **Filed:** 2026-12-28, by kiran (its [port plan](https://github.com/MacCracken/kiran/blob/main/docs/development/kiran-port-plan.md), row L7). Measured at
 majra **2.13.1** (latest tag, worktree clean) with cyrius **6.7.24**; Windows programs were run under Wine.
 **Kind:** a request, not a regression. `docs/development/state.md` says "Windows is not a majra target".
