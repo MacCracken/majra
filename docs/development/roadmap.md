@@ -30,7 +30,8 @@ longer waits for one to fire.
   fixes, performance and documentation with no API change. Each item that adds
   public API therefore takes a MINOR of its own. A release function for
   something majra already hands out is hygiene, not a capability: it rides the
-  next MINOR, as 2.11.0's did.
+  next MINOR, as 2.11.0's did, unless the maintainer wants it sooner, as with
+  2.13.5's `relay_free`.
 - **A P(-1) patch closes every line.** CLAUDE.md § Process runs the hardening
   pass before any MINOR cut and at the v3.0 cut, and ships it as the line's last
   PATCH. 2.12's shipped as 2.12.4; the later ones get their numbers when their

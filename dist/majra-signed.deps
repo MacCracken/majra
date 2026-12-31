@@ -4,7 +4,6 @@ syscalls
 str
 result
 freelist
-sync
 atomic
 hashmap
 fnptr
@@ -13,5 +12,6 @@ chrono
 string
 ct
 sigil
+sync
 fmt
 thread

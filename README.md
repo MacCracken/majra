@@ -12,7 +12,7 @@ Majra provides shared messaging primitives for the [AGNOS](https://github.com/Ma
 |--------|-------------|
 | **pubsub** | Three-tier pub/sub: DirectChannel, HashedChannel, PubSub with MQTT wildcard matching. Unsubscribe + per-subscriber lag policy (`PUBSUB_LAG_BLOCK` is the default — a stalled subscriber blocks publishes to its own topic) |
 | **queue** | Multi-tier priority queue + ManagedQueue with job lifecycle management |
-| **relay** | Sequenced, deduplicated relay — unicast (`relay_send`) and broadcast (`relay_broadcast`) |
+| **relay** | Sequenced, deduplicated relay — unicast (`relay_send`) and broadcast (`relay_broadcast`); `relay_free` gives one back |
 | **transport** | Transport vtable + connection pool with circuit breaker |
 | **ipc** | Length-prefixed framing over Unix domain sockets |
 | **ipc_encrypted** | AES-256-GCM encrypted IPC with key rotation and nonce tracking |
@@ -127,7 +127,7 @@ pg_save_workflow_def(conn, "wf-1", "my workflow", "[]");
 ## Architecture
 
 ```
-majra (v2.13.4, ~10,894 lines across 22 modules; 11,768 across 23 files counting the src/main.cyr self-test entry — see docs/development/state.md)
+majra (v2.13.5, ~10,984 lines across 22 modules; 11,858 across 23 files counting the src/main.cyr self-test entry — see docs/development/state.md)
 │
 │ ── Core ──────────────────────────────────────
 ├── error           Error codes + result helpers
@@ -183,7 +183,7 @@ cyrius build --no-deps src/main.cyr build/majra
 # Run core tests
 ./build/majra
 
-# Full test matrix — 1,813 assertions at 2.13.4.
+# Full test matrix — 1,839 assertions at 2.13.5.
 # Counts move every release; docs/development/state.md carries the current ones.
 cyrius build --no-deps tests/test_core.tcyr        build/test_core        && ./build/test_core
 cyrius build --no-deps tests/test_backends.tcyr    build/test_backends    && ./build/test_backends
@@ -272,9 +272,9 @@ There is no separate sigil profile to pull for a `signed`-only consumer: sigil r
 
 Majra was originally a Rust library (v1.0.4, ~13,000 lines). It was ported to Cyrius via `cyrius port`, re-implementing all modules from scratch.
 
-| Metric | Rust v1.0.4 | Cyrius v2.13.4 |
+| Metric | Rust v1.0.4 | Cyrius v2.13.5 |
 |--------|-------------|---------------|
-| Source lines | 12,969 | 11,768 (all of `src/`, incl. the 874-line `src/main.cyr` test entry; 10,894 in the 22 modules — much of the growth since the port is rationale comments from five hardening passes) |
+| Source lines | 12,969 | 11,858 (all of `src/`, incl. the 874-line `src/main.cyr` test entry; 10,984 in the 22 modules — much of the growth since the port is rationale comments from five hardening passes) |
 | Modules | 22 | 22 (QUIC transport not ported yet — pinned to 2.15.0; see roadmap § 2.15.0) |
 | Dependencies | 25 crates | 0 — sigil is a folded stdlib module |
 | Toolchain | cargo + rustc + LLVM | cyrius 6.7.24 |

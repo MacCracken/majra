@@ -3038,6 +3038,211 @@ fn test_relay_threaded_stress() {
     println("  relay_threaded_stress: ok");
 }
 
+# --- 2.13.5: a relay is given back whole -------------------------------------
+
+# Through 2.13.4 there was no relay_free: each relay kept six freelist blocks and
+# 1,048 bytes of the bump heap, and one more key and entry for each sender.
+
+# How many descriptors are open, counted by the lowest free one, and how many
+# threads run. 0 off Linux, where /proc is missing: the memory is counted there.
+fn _t14_lowest_fd() {
+    #ifdef CYRIUS_TARGET_LINUX
+    var fd = sys_open("/proc/self/status", 0, 0);
+    if (fd >= 0) { sys_close(fd); }
+    return fd;
+    #endif
+    return 0;
+}
+
+fn _t14_threads() {
+    #ifdef CYRIUS_TARGET_LINUX
+    var fd = sys_open("/proc/self/status", 0, 0);
+    if (fd < 0) { return fd; }
+    var buf = fl_calloc(4096);
+    sys_read(fd, buf, 4095);
+    sys_close(fd);
+    var i = 0;
+    var n = 0 - 1;
+    while (load8(buf + i) != 0 && n < 0) {
+        if (memeq(buf + i, "Threads:", 8) == 1) {
+            i = i + 8;
+            while (load8(buf + i) == 9 || load8(buf + i) == 32) { i = i + 1; }
+            n = 0;
+            while (load8(buf + i) >= 48 && load8(buf + i) <= 57) {
+                n = n * 10 + load8(buf + i) - 48;
+                i = i + 1;
+            }
+        }
+        i = i + 1;
+    }
+    fl_free(buf);
+    return n;
+    #endif
+    return 0;
+}
+
+# Make a relay, use every part of it, and give it back: two subscribers, one of
+# them full; `senders` senders, more than the 16 slots the table starts with; a
+# repeat, a gap and an eviction. One channel is drained and freed before
+# relay_free and one after it, still holding messages.
+fn _t14_round(names, senders) {
+    var r = relay_with_capacity("me", 4);
+    var early = relay_subscribe(r);
+    var late = relay_subscribe(r);
+    var i = 0;
+    while (i < 6) { relay_send(r, "x", "t", i); i = i + 1; }
+    i = 0;
+    while (i < senders) {
+        var m = relay_msg_new(1 + i % 2, vec_get(names, i), 0, "t", i);
+        relay_receive(r, m);
+        relay_receive(r, m);
+        relay_msg_release(m);
+        if (i == senders - 2) { relay_set_max_dedup(r, senders - 1); }
+        i = i + 1;
+    }
+    var st = relay_stats(r);
+    var ok = load64(st) == 6 && load64(st + 8) == senders && load64(st + 16) == senders;
+    ok = ok && load64(st + 24) == 1 && load64(st + 32) == senders - 1 && load64(st + 40) == senders / 2;
+
+    relay_unsubscribe(r, early);
+    var held = _t14_drain(early);
+    chan_close(early);
+    chan_free(early);
+    relay_free(r);
+
+    # What the relay left in `late` is still whole.
+    var first = chan_try_recv(late);
+    ok = ok && held == 4 && load64(first) == 1 && streq(load64(first + 8), "me") == 1;
+    relay_msg_release(first);
+    var rest = _t14_drain(late);
+    ok = ok && rest == 3;
+    chan_close(late);
+    chan_free(late);
+    relay_stats_free(st);
+    return ok;
+}
+
+fn _t14_drain(ch) {
+    var n = 0;
+    while (1) {
+        var m = chan_try_recv(ch);
+        if (m == 0) { return n; }
+        relay_msg_release(m);
+        n = n + 1;
+    }
+    return n;
+}
+
+# Poison mode counts the live blocks, and it refuses a block freed twice or
+# written after its free.
+fn test_relay_free_gives_everything_back() {
+    var names = vec_new();
+    var i = 0;
+    while (i < 40) { vec_push(names, _t8_intkey(700000 + i)); i = i + 1; }
+    var was = fl_poison_active();
+    var bad0 = fl_poison_violations();
+    fl_poison_enable();
+    _t14_round(names, 40);
+    var fd0 = _t14_lowest_fd();
+    var th0 = _t14_threads();
+    var live0 = fl_live_count();
+    var u0 = alloc_used();
+    var right = 0;
+    i = 0;
+    while (i < 1000) {
+        if (_t14_round(names, 40)) { right = right + 1; }
+        i = i + 1;
+    }
+    var live = fl_live_count() - live0;
+    var bump = alloc_used() - u0;
+    assert_eq(right, 1000, "relay_free: 1000 relays each did what a relay does");
+    assert_eq(live, 0, "relay_free: and left no freelist block behind");
+    assert_eq(bump, 0, "relay_free: nor a byte of the bump heap");
+    assert_eq(_t14_lowest_fd() - fd0, 0, "relay_free: nor a file or socket");
+    # A thread of an earlier test can end meanwhile, so there may be fewer.
+    var more = _t14_threads() - th0;
+    if (more < 0) { more = 0; }
+    assert_eq(more, 0, "relay_free: nor a thread");
+    assert_eq(fl_poison_violations() - bad0, 0, "relay_free: no block is freed twice or used after");
+    assert_eq(relay_free(0), 0, "relay_free: a null relay is nothing to do");
+    assert_eq(counter_free(0), 0, "counter_free: nor is a null counter");
+    if (was == 0) { fl_poison_disable(); }
+    println("  relay_free_gives_everything_back: ok");
+}
+
+# A relay's memory can be refused at any block. Each call then answers 0 and
+# keeps nothing.
+fn test_relay_without_memory() {
+    var was = fl_poison_active();
+    fl_poison_enable();
+    var live0 = fl_live_count();
+    var refused = 0;
+    var kept = 0;
+    var r = 0;
+    while (r == 0 && refused < 100) {
+        fl_fail_after(refused);
+        r = relay_new("me");
+        fl_fail_after(0 - 1);
+        if (r == 0) {
+            refused = refused + 1;
+            if (fl_live_count() != live0) { kept = kept + 1; }
+        }
+    }
+    assert(r != 0 && refused > 0, "no memory: relay_new answers 0 until it has every block");
+    assert_eq(kept, 0, "no memory: and gives back those it had");
+
+    fl_fail_after(0);
+    var none = relay_subscribe(r);
+    fl_fail_after(0 - 1);
+    assert_eq(none, 0, "no memory: relay_subscribe answers 0");
+    assert_eq(relay_subscriber_count(r), 0, "no memory: and adds nobody to the fan-out");
+    # The list of subscribers starts with 16 places: the 17th has to grow it.
+    var i = 0;
+    while (i < 16) { relay_subscribe(r); i = i + 1; }
+    fl_fail_after(1);
+    none = relay_subscribe(r);
+    fl_fail_after(0 - 1);
+    assert_eq(none, 0, "no memory: a 17th subscriber with a ring and no place gets 0");
+    assert_eq(relay_subscriber_count(r), 16, "no memory: and the 16 are still there");
+    assert(relay_subscribe(r) != 0, "no memory: the next one is served again");
+
+    # A new sender takes two blocks, and at the 12th the table has to grow.
+    var m = relay_msg_new(1, "n2", 0, "t", 0);
+    var got = 0;
+    fl_fail_after(0);
+    got = got + relay_receive_ex(r, m);
+    fl_fail_after(1);
+    got = got + relay_receive_ex(r, m);
+    fl_fail_after(0 - 1);
+    assert_eq(got, 0, "no memory: a sender it can't remember is not delivered");
+    assert_eq(relay_dedup_table_size(r), 0, "no memory: nor recorded");
+    assert_eq(relay_msg_refcount(m), 1, "no memory: nor handed to a subscriber");
+    assert(relay_receive(r, m) != 0, "no memory: the same message is accepted later");
+    relay_msg_release(m);
+    var grew = 0;
+    i = 0;
+    while (i < 40) {
+        m = relay_msg_new(1, _t8_intkey(710000 + i), 0, "t", 0);
+        var cap = map_cap(load64(r + 16));
+        fl_fail_after(2);
+        var inc = relay_receive_ex(r, m);
+        fl_fail_after(0 - 1);
+        if (inc == 0 && relay_last_seq(r, load64(m + 8)) == 0 - 1) {
+            grew = grew + 1;
+            inc = relay_receive_ex(r, m);
+            if (inc == 0 || map_cap(load64(r + 16)) != cap * 2) { grew = 0 - 100; }
+        }
+        incoming_msg_free(inc);
+        relay_msg_release(m);
+        i = i + 1;
+    }
+    assert(grew > 0, "no memory: a table that can't grow refuses the sender, and takes it later");
+    assert_eq(relay_dedup_table_size(r), 41, "no memory: all 41 are known in the end");
+    relay_free(r);
+    if (was == 0) { fl_poison_disable(); }
+    println("  relay_without_memory: ok");
+}
+
 # --- F022 / F025 / F026 / F030 / F031 / F090 / F107 / F108: pubsub ----------
 
 fn test_pubsub_keys_are_owned() {
@@ -4426,6 +4631,8 @@ fn main() {
     test_relay_evict_stale_dedup();
     test_relay_dedup_churn_reclaims_tombstones();
     test_relay_threaded_stress();
+    test_relay_free_gives_everything_back();
+    test_relay_without_memory();
 
     # Barrier
     test_barrier_duplicate_arrival();

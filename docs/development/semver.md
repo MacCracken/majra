@@ -92,6 +92,12 @@ proposed public name against the `lib/` snapshot before adding it:
 grep -rn "^fn <name>\b" lib/
 ```
 
+### A release function in a PATCH (2.13.5)
+
+`relay_free` and `counter_free` are new public functions, which the promise above puts in a MINOR. The
+maintainer had them shipped in **2.13.5**: they repair a reported leak, and a consumer waited for them.
+Nothing that exists changes for a caller.
+
 ### Security fixes that require a wire change (added 2.9.0)
 
 A defect in a wire format cannot always be fixed compatibly: cross-connection
@@ -141,9 +147,9 @@ under Documented exceptions above:
 
 | Module | Stable since |
 |--------|-------------|
-| error, counter, envelope, namespace | 2.0.0 (error codes `MAJRA_ERR_*` since 2.8.0; bare `ERR_*` deprecated — see Deprecations; `namespace_str_free` since 2.13.0, and the namespace builders return owned copies) |
+| error, counter, envelope, namespace | 2.0.0 (`counter_free` since 2.13.5; error codes `MAJRA_ERR_*` since 2.8.0; bare `ERR_*` deprecated — see Deprecations; `namespace_str_free` since 2.13.0, and the namespace builders return owned copies) |
 | metrics, ratelimit, heartbeat | 2.0.0 (the four wider metrics hooks pass all their arguments since 2.12.0; `_metrics_arg3` / `_metrics_arg4` deprecated — see Deprecations) |
-| queue, pubsub, relay, barrier | 2.0.0 |
+| queue, pubsub, relay, barrier | 2.0.0 (`relay_free` since 2.13.5) |
 | ipc, transport, fleet, dag | 2.0.0 |
 | redis_backend, postgres_backend, ws | 2.0.0 (`ws_send_text` / `ws_recv_frame` renamed `majra_ws_*` at 2.8.0 — see Documented exceptions; `pg_connect_tls`, `pg_conn_is_tls`, `PG_SCRAM_MAX_ITERATIONS`, `PG_TLS_HANDSHAKE_NS` since 2.13.0) |
 | ipc_encrypted wire format | 2.0.0 framing; **session handshake at 2.9.0** — see Security fixes that require a wire change |

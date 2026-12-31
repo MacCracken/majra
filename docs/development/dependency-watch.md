@@ -1,6 +1,6 @@
 # Dependency Watch
 
-majra (2.13.4) has **zero declared git dependencies.** Everything it consumes —
+majra (2.13.5) has **zero declared git dependencies.** Everything it consumes —
 sigil included — arrives in the version-pinned stdlib snapshot that
 `cyrius lib sync --full` copies into `./lib/`, so the cyrius pin in
 `cyrius.cyml [package].cyrius` is the single knob that moves any dep version.

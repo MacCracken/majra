@@ -5,6 +5,57 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.13.5] - 2026-12-30
+
+**A relay can be given back.** Two new functions, `relay_free` and `counter_free`. They come in a patch
+by the maintainer's decision: see [semver.md](docs/development/semver.md), Documented exceptions.
+**1,839 assertions** (core 205 · expanded 778 · backends 632 · patra-queue 113 · relay bundle 111), plus
+47 live.
+
+### Added
+
+- **`relay_free(r)`** releases a relay: the senders it remembers, its counters and itself.
+  - **When.** When nobody uses the relay any more, as with `chan_free`. majra cannot check that.
+  - **What stays the caller's.** The channels that `relay_subscribe` returned, and the messages in them:
+    drain, close and free them before or after. Also the node id, which is kept and not copied, and
+    which a message holds as its sender; and a `relay_stats` block, which `relay_stats_free` releases.
+- **`counter_free(c)`** releases a counter from `counter_new`.
+
+### Fixed
+
+- **[low] Every relay kept its memory for good.** Filed by kiran, a game that makes a relay for each world.
+  - **Before.** A thousand relays with one broadcast each left 6,000 freelist blocks and 1,048,000 bytes of
+    the bump heap behind, and every remembered sender two more blocks.
+  - **Now.** The relay's two maps, its list of subscribers and its locks are on the freelist as well, and
+    `relay_free` returns all of it. A thousand relays with 40 senders and two subscribers each, made,
+    used and freed, leave nothing: 0 blocks, 0 bytes, and no thread, file or socket.
+
+### Changed
+
+- **The relay's block is 112 bytes, not 104, and a counter's 24, not 16.** Each holds its lock at its
+  end. No existing offset moves.
+- **A relay that runs out of memory says so.** `relay_new` and `relay_with_capacity` answer 0 and keep
+  nothing. `relay_subscribe` answers 0 when its list of subscribers cannot grow. `relay_receive` skips a
+  message from a new sender that it cannot remember, and accepts the same message later. Until now the
+  process crashed or ended in these cases.
+
+### Tests
+
+- **`tests/test_core.tcyr`: 757 → 778.** The thousand relays above, counted in poison mode, which also
+  refuses a block that is freed twice. A relay refused each of its blocks in turn, and a subscriber and
+  a sender with no memory left. With 2.13.4's relay the first test finds 84,000 blocks and 3,368,000
+  bytes left.
+- **`tests/test_relay_bundle.tcyr`: 106 → 111.** The same for the shipped bundle, on x86_64, aarch64 and
+  Windows.
+
+### Verified
+
+- **Under `qemu-aarch64`**: the expanded suite 25 times, the relay bundle 25, the other three 5 times each,
+  all clean. The four soaks and three fuzz harnesses too, there and natively.
+- **Under wine 11.23**: the relay bundle 25 times, the other suites 5 times each, all clean. Not run on a
+  real Windows machine.
+- **The relay bundle on cyrius 6.7.21**, the oldest it supports: it builds, and a relay leaves nothing.
+
 ## [2.13.4] - 2026-12-29
 
 **`encrypted_ipc_close` no longer hangs while another thread is sending.** One fix, no API change.

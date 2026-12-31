@@ -3,15 +3,35 @@
 #
 # Replaces Rust's AtomicU64 Counter and evict_from_dashmap utility.
 
-# Counter struct layout (16 bytes):
-#   offset 0: value (i64)
-#   offset 8: mutex ptr (i64) — unused since 2.8.1, kept for layout/ABI
+# Counter struct layout (24 bytes; 16 through 2.13.4):
+#   offset  0: value (i64)
+#   offset  8: mutex ptr (i64) — unused since 2.8.1, kept for layout/ABI
+#   offset 16: the mutex it points to (2.13.5), so counter_free releases that too
 
+# Returns a counter at 0, or 0 when no memory is left.
 fn counter_new() {
-    var c = fl_alloc(16);
+    var c = fl_alloc(24);
+    if (c == 0) { return 0; }
     store64(c, 0);
-    store64(c + 8, mutex_new());
+    store64(c + 8, c + 16);
+    _majra_mutex_init(c + 16);
     return c;
+}
+
+# Release a counter that nobody uses any more.
+fn counter_free(c) {
+    if (c != 0) { fl_free(c); }
+    return 0;
+}
+
+# Make the 8 bytes at `m` an unlocked mutex, for one that lies inside another
+# block and is released with it: mutex_new takes its 8 bytes from the bump heap
+# for good. A mutex is one cell and 0 is unlocked, on every target.
+# ⚠ lib/sync.cyr has this as `_mutex_cell_init` since cyrius 6.7.22; the bundles
+# still build on 6.7.21, which does not.
+fn _majra_mutex_init(m) {
+    store64(m, 0);
+    return 0;
 }
 
 # ⚠ Since 2.8.1 inc/add are a single `atomic_fetch_add` (x86 `lock xadd`,
@@ -107,7 +127,7 @@ fn _majra_map_compact(m, empties) {
     map_clear(m);
     i = 0;
     while (i < n) {
-        map_set(m, load64(scratch + i * 16), load64(scratch + i * 16 + 8));
+        _majra_map_set(m, load64(scratch + i * 16), load64(scratch + i * 16 + 8));
         i = i + 1;
     }
     fl_free(scratch);

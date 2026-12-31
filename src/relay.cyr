@@ -65,13 +65,13 @@ fn relay_msg_timestamp(m) {
 #   offset 0: last_seq (i64)
 #   offset 8: last_seen_ns (i64)
 
-# Relay struct (104 bytes):
+# Relay struct (112 bytes; 104 through 2.13.4):
 #   offset  0: node_id (i64) — cstr
 #   offset  8: next_seq (i64)
 #   offset 16: seen (i64) — hashmap: sender cstr (an OWNED copy) -> DedupEntry ptr
 #   offset 24: subscribers (i64) — vec of channel ptrs
 #   offset 32: pending_requests (i64) — hashmap: correlation_id -> channel ptr
-#   offset 40: mutex (i64)
+#   offset 40: mutex (i64) — ptr to offset 104
 #   offset 48: messages_sent (i64) — counter ptr
 #   offset 56: messages_received (i64) — counter ptr
 #   offset 64: duplicates_dropped (i64) — counter ptr
@@ -79,12 +79,19 @@ fn relay_msg_timestamp(m) {
 #   offset 80: max_dedup (i64) — 0 = unbounded (the default)
 #   offset 88: sequence_gaps (i64) — counter ptr  (2.6.0)
 #   offset 96: capacity (i64) — subscriber channel depth (2.6.5)
+#   offset 104: the mutex itself (2.13.5)
+#
+# All of it is on the freelist since 2.13.5, so relay_free releases all of it.
+# ⚠ Grow `seen` through `_majra_map_set` and `subscribers` through
+# `_majra_vec_push`, never `map_set` / `vec_push`: see src/counter.cyr.
 
 # The subscriber channel depth `relay_subscribe` hands out when none is asked
 # for. Rust's `Relay::with_defaults`, and what every caller got before 2.6.5.
 var RELAY_DEFAULT_CAPACITY = 256;
 
-# Create a relay for `node_id` with the default subscriber depth of 256.
+# Create a relay for `node_id` with the default subscriber depth of 256, or
+# return 0 when no memory is left. `node_id` is kept, not copied. Release the
+# relay with relay_free.
 #
 # Dedup is unbounded by default; see `relay_set_max_dedup` before changing that.
 fn relay_new(node_id) {
@@ -105,13 +112,15 @@ fn relay_new(node_id) {
 # tiny buffer while the channel recorded the huge cap, and sends wrote past the
 # allocation. It refuses such a cap now; the bound here stays as the sane limit.
 fn relay_with_capacity(node_id, capacity) {
-    var r = fl_alloc(104);
+    var r = fl_alloc(112);
+    if (r == 0) { return 0; }
     store64(r, node_id);
     store64(r + 8, 1);
-    store64(r + 16, map_new());
-    store64(r + 24, vec_new());
-    store64(r + 32, map_new());
-    store64(r + 40, mutex_new());
+    store64(r + 16, _majra_map_new());
+    store64(r + 24, _majra_vec_new());
+    store64(r + 32, _majra_map_new());
+    store64(r + 40, r + 104);
+    _majra_mutex_init(r + 104);
     store64(r + 48, counter_new());
     store64(r + 56, counter_new());
     store64(r + 64, counter_new());
@@ -120,7 +129,51 @@ fn relay_with_capacity(node_id, capacity) {
     store64(r + 88, counter_new());
     if (capacity <= 0 || capacity > 16777216) { capacity = RELAY_DEFAULT_CAPACITY; }
     store64(r + 96, capacity);
+    # Refused blocks are usually the last ones asked for, but any may be missing.
+    var whole = load64(r + 16) != 0 && load64(r + 24) != 0 && load64(r + 32) != 0;
+    whole = whole && load64(r + 48) != 0 && load64(r + 56) != 0 && load64(r + 64) != 0;
+    whole = whole && load64(r + 72) != 0 && load64(r + 88) != 0;
+    if (whole == 0) {
+        relay_free(r);
+        return 0;
+    }
     return r;
+}
+
+# Release a relay: the senders it remembers, its counters and itself. Returns 0,
+# and 0 for a null relay.
+#
+# ⚠ Nobody may use `r` any more, as with `chan_free`: no thread may be in one of
+# its calls or make another. Nothing here can check that.
+#
+# What is not the relay's own stays. The channels relay_subscribe returned are
+# the caller's, as after relay_unsubscribe: they may still be drained, each
+# message released with `relay_msg_release`, then closed and freed, before this
+# call or after it. So are `node_id` and the blocks of `relay_stats`. A message
+# holds `node_id` as its sender: keep that until the last message is released.
+fn relay_free(r) {
+    if (r == 0) { return 0; }
+    var seen = load64(r + 16);
+    if (seen != 0) {
+        var entries = map_entries(seen);
+        var cap = map_cap(seen);
+        var i = 0;
+        while (i < cap) {
+            var sp = entries + i * 24;
+            if (load64(sp + 16) == 1) { _relay_dedup_drop_slot(seen, sp); }
+            i = i + 1;
+        }
+    }
+    _majra_map_free(seen);
+    _majra_map_free(load64(r + 32));
+    _majra_vec_free(load64(r + 24));
+    counter_free(load64(r + 48));
+    counter_free(load64(r + 56));
+    counter_free(load64(r + 64));
+    counter_free(load64(r + 72));
+    counter_free(load64(r + 88));
+    fl_free(r);
+    return 0;
 }
 
 # Bound the dedup table to `max` senders, evicting the least-recently-seen when
@@ -276,15 +329,20 @@ fn relay_capacity(r) {
     return load64(r + 96);
 }
 
-# Subscribe to inbound messages. Returns a channel, or 0 if its ring could not
-# be allocated.
+# Subscribe to inbound messages. Returns a channel, or 0 when there is no memory
+# for its ring or for its place in the fan-out.
 fn relay_subscribe(r) {
     var ch = chan_new(load64(r + 96));
     if (ch == 0 || load64(ch) == 0) { return 0; }
     var mtx = load64(r + 40);
     mutex_lock(mtx);
-    vec_push(load64(r + 24), ch);
+    var kept = _majra_vec_push(load64(r + 24), ch);
     mutex_unlock(mtx);
+    if (kept != 0) {
+        # `chan_free` would release it too, but cyrius has that since 6.7.22 only.
+        chan_close(ch);
+        return 0;
+    }
     return ch;
 }
 
@@ -332,6 +390,7 @@ fn relay_subscriber_count(r) {
 }
 
 # Allocate a dedup entry for a new sender. Caller must hold the relay mutex.
+# Returns 0, with nothing kept, when no memory is left.
 #
 # ⚠ 2.6.0: this took its inputs from FILE-SCOPE globals until then, as did
 # `relay_receive` itself. The comment they carried said they "predate cc5" and
@@ -350,13 +409,18 @@ fn relay_subscriber_count(r) {
 fn _relay_alloc_dedup_entry(dmap, key, seq, now) {
     var n = strlen(key);
     var owned = fl_alloc(n + 1);
+    if (owned == 0) { return 0; }
     memcpy(owned, key, n);
     store8(owned + n, 0);
     var entry = fl_alloc(16);
-    store64(entry, seq);
-    store64(entry + 8, now);
-    map_set(dmap, owned, entry);
-    return entry;
+    if (entry != 0) {
+        store64(entry, seq);
+        store64(entry + 8, now);
+        if (_majra_map_set(dmap, owned, entry) == 0) { return entry; }
+        fl_free(entry);
+    }
+    fl_free(owned);
+    return 0;
 }
 
 # Remove the dedup slot at `sp` and release its entry and owned key.
@@ -434,7 +498,9 @@ fn relay_last_seq(r, from) {
 }
 
 # Process an incoming message. Returns an IncomingMessage ptr, or 0 if the
-# message was skipped (ours, addressed elsewhere, or a duplicate).
+# message was skipped (ours, addressed elsewhere, or a duplicate). A new sender
+# that there is no memory to remember is skipped as well: its message is neither
+# delivered nor recorded, so the same one is accepted when it comes again.
 #
 # ⚠ 2.6.0 made this REENTRANT. It previously stashed its arguments and dedup
 # state in file-scope globals AND took no lock at all, while every other mutating
@@ -485,9 +551,13 @@ fn relay_receive_ex(r, msg) {
         store64(entry, seq);
         store64(entry + 8, now);
     } else {
+        entry = _relay_alloc_dedup_entry(seen, sender, seq, now);
+        if (entry == 0) {
+            mutex_unlock(mtx);
+            return 0;
+        }
         # A first message whose sequence is not 1 also skipped messages.
         if (seq != 1) { counter_inc(load64(r + 88)); }
-        entry = _relay_alloc_dedup_entry(seen, sender, seq, now);
     }
 
     # Enforce the dedup table bound, if one was set. See relay_set_max_dedup for

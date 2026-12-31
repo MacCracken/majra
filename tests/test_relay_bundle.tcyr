@@ -470,6 +470,39 @@ fn test_steady_traffic_keeps_no_memory() {
     println("  steady_traffic_keeps_no_memory: ok");
 }
 
+# A game that ends one world and begins the next makes a relay each time. Poison
+# mode counts the live freelist blocks and refuses one that is freed twice.
+fn test_a_relay_is_given_back() {
+    fl_poison_enable();
+    var blocks = 0;
+    var bump = 0;
+    var right = 0;
+    var i = 0;
+    while (i < 1001) {
+        if (i == 1) {
+            blocks = fl_live_count();
+            bump = alloc_used();
+        }
+        var r = relay_new("peer-1");
+        var ch = relay_subscribe(r);
+        relay_broadcast(r, "game.state", i);
+        var took = _arrive(r, 1, "peer-2", 0) + _arrive(r, 1, "peer-2", 0) + _arrive(r, 1, "peer-3", "peer-1");
+        relay_free(r);
+        # The channel is the subscriber's: what it holds outlives the relay.
+        if (took == 2 && _drain(ch) == 3) { right = right + 1; }
+        chan_close(ch);
+        chan_free(ch);
+        i = i + 1;
+    }
+    assert_eq(right, 1001, "1,001 relays, one after the other, each do their work");
+    assert_eq(fl_live_count() - blocks, 0, "and leave no block of the freelist behind");
+    assert_eq(alloc_used() - bump, 0, "nor a byte of the bump heap");
+    assert_eq(fl_poison_violations(), 0, "none is freed twice");
+    assert_eq(relay_free(0), 0, "no relay is nothing to give back");
+    fl_poison_disable();
+    println("  a_relay_is_given_back: ok");
+}
+
 # Runs every test above, in order; the failure count is the exit code.
 fn main() {
     alloc_init();
@@ -494,6 +527,7 @@ fn main() {
     test_namespaced_topic();
     test_hooks_and_errors();
     test_steady_traffic_keeps_no_memory();
+    test_a_relay_is_given_back();
 
     return assert_summary();
 }

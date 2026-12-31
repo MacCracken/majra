@@ -4,12 +4,12 @@ syscalls
 str
 result
 freelist
-sync
 atomic
 hashmap
 fnptr
 vec
 chrono
 string
+sync
 fmt
 thread

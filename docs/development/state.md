@@ -6,7 +6,7 @@ type: state
 
 # Current State — majra
 
-> **Last refresh**: 2026-12-29 (2.13.4) | **Refresh cadence**: every release (ideally bumped by the release post-hook).
+> **Last refresh**: 2026-12-30 (2.13.5) | **Refresh cadence**: every release (ideally bumped by the release post-hook).
 > **What this file is**: volatile state. The companion `CLAUDE.md` holds durable rules; this file holds whatever drifts release-to-release. Per [first-party-documentation § CLAUDE.md](https://github.com/MacCracken/agnosticos/blob/main/docs/development/planning/first-party-documentation.md#claudemd), version numbers, test counts, consumer lists, and in-flight work all live here, not in `CLAUDE.md`.
 
 ---
@@ -15,9 +15,9 @@ type: state
 
 | File | Value | Source |
 |---|---|---|
-| `VERSION` | **2.13.4** | single source of truth |
+| `VERSION` | **2.13.5** | single source of truth |
 | `cyrius.cyml [package].version` | `${file:VERSION}` | reads `VERSION` |
-| Latest git tag | `2.13.3` (2.13.4 pending tag) | release workflow asserts `VERSION == tag` |
+| Latest git tag | `2.13.4` (2.13.5 pending tag) | release workflow asserts `VERSION == tag` |
 
 ## Toolchain
 
@@ -97,12 +97,12 @@ enforces match: 124 verified, 0 failed.
 
 | Target | Lines | Bytes |
 |---|---|---|
-| `dist/majra.cyr` (core) | 6,550 | 238 KB |
-| `dist/majra-signed.cyr` | 6,815 | 250 KB |
-| `dist/majra-admin.cyr` | 6,888 | 252 KB |
-| `dist/majra-backends.cyr` | 10,969 | 407 KB |
-| `dist/majra-relay.cyr` | 1,665 | 63 KB |
-| `src/` total | 11,768 lines across 23 files (2.13.4; 11,739 at 2.13.3) | — |
+| `dist/majra.cyr` (core) | 6,640 | 242 KB |
+| `dist/majra-signed.cyr` | 6,905 | 254 KB |
+| `dist/majra-admin.cyr` | 6,978 | 256 KB |
+| `dist/majra-backends.cyr` | 11,059 | 410 KB |
+| `dist/majra-relay.cyr` | 1,755 | 66 KB |
+| `src/` total | 11,858 lines across 23 files (2.13.5; 11,768 at 2.13.4) | — |
 
 > 2.13.1: `src/` −52 lines (majra's own freelist `Allocator`, the two frees and the
 > compaction calls are gone). `build/majra`, dead code eliminated as CI builds it:
@@ -122,17 +122,17 @@ enforces match: 124 verified, 0 failed.
 | Suite | Entry point | Assertions | Notes |
 |---|---|---|---|
 | Core | `src/main.cyr` (binary self-tests) | 205 | runs as part of `cyrius build` smoke; 203 → 205 at 2.12.0 (null-handle `*_evict_to`) |
-| Expanded | `tests/test_core.tcyr` | 757 | broader unit coverage. 754 → 757 at 2.13.3 (a wait compares 4 bytes); 736 → 754 at 2.13.1 (freelist vecs and maps free an outgrown buffer once; key churn with live keys in the table); 668 → 727 at 2.12.0 (the key cap, LRU order, ties and the no-scratch fallback, select-vs-sort, the sliding-window twin, wider metrics hooks incl. four threads); 727 → 736 at 2.13.0 (the namespace builders' released strings); 754 under qemu, where one x86-only test's three asserts do not run. Per-release growth is in the CHANGELOG |
+| Expanded | `tests/test_core.tcyr` | 778 | broader unit coverage. 757 → 778 at 2.13.5 (a relay given back, a relay with no memory left); 754 → 757 at 2.13.3 (a wait compares 4 bytes); 736 → 754 at 2.13.1 (freelist vecs and maps free an outgrown buffer once; key churn with live keys in the table); 668 → 727 at 2.12.0 (the key cap, LRU order, ties and the no-scratch fallback, select-vs-sort, the sliding-window twin, wider metrics hooks incl. four threads); 727 → 736 at 2.13.0 (the namespace builders' released strings); 775 under qemu, where one x86-only test's three asserts do not run. Per-release growth is in the CHANGELOG |
 | Backends | `tests/test_backends.tcyr` | 632 | redis / pg / ws / aes-gcm / signed_envelope / admin; 616 → 632 at 2.13.4 (closing an encrypted connection while another thread sends, and from two threads); 605 → 616 at 2.13.3 (a shutdown wakes a parked reader and writer, the admin endpoint over TCP); 610 and 2 skipped on Windows, where the Unix-socket tests are replaced by the error they answer; 547 → 557 at 2.10.1 (P(-1): mixed-seed sk, admin arena, strict RESP integers); 557 → 605 at 2.13.0 (SCRAM: RFC 7677 vector, server-first refusals, a fake SCRAM server over plaintext and TLS; pooled TLS arenas) |
 | Patra-queue | `tests/test_patra_queue.tcyr` | 113 | 101 → 113 at 2.13.1 (eight of the eleven page reads of an enqueue failed in turn: refused, and every committed byte as it was); 71 → 82 at 2.12.1 (a corrupt TEXT ref is not delivered); 82 → 88 at 2.12.2 (the stall test tells a refused enqueue from a lost job); 88 → 101 at 2.12.4 (one handle shared by three threads, a corrupt job failed rather than blocking the queue, open/close bump growth). Separate entry — split out at 2.4.0 to stay under the then-16384 cc5 fixup cap (the table starts at 1,048,576 and grows on demand at the 6.7.24 pin — growable since cyrius 6.2.0); split kept as documented architecture |
-| Relay bundle | `tests/test_relay_bundle.tcyr` | 106 | new at 2.13.2. The only suite that includes a bundle (`dist/majra-relay.cyr`) instead of `src/`. `tests/relay-targets.sh` runs it on x86_64, aarch64 and Windows and compares the outputs byte for byte |
-| **CI total** | | **1,813** | |
+| Relay bundle | `tests/test_relay_bundle.tcyr` | 111 | new at 2.13.2; 106 → 111 at 2.13.5 (a relay given back). The only suite that includes a bundle (`dist/majra-relay.cyr`) instead of `src/`. `tests/relay-targets.sh` runs it on x86_64, aarch64 and Windows and compares the outputs byte for byte |
+| **CI total** | | **1,839** | |
 | Live integration | `tests/test_live.tcyr` | 47 | requires Redis + PostgreSQL configured as CI's live job does (scram-sha-256, ssl on) — see testing.md § Live Test Setup for the docker recipe; 7 Redis + 6 PostgreSQL categories, SCRAM and TLS since 2.13.0 |
 | Fuzz harnesses | `fuzz/*.fcyr` | 3 binaries | model/oracle-checked since 2.8.2; `<harness> [iterations] [seed]`, seed printed; CI runs 500 iterations × 10 s timeout |
 | Benchmarks | `benches/bench_all.bcyr` | 20 targets (`ratelimit_evict_to` since 2.12.0) | history in `bench-history.csv` (tracked; rows for 2.8.0, 2.8.1, 2.10.0, 2.10.1, 2.11.0, 2.12.0, 2.12.1, 2.12.3, 2.13.0). Rows taken on different days and loads are not comparable, so a release head-to-head rebuilds the prior tree and runs interleaved A/B |
 | Examples | `examples/*.cyr` | 2 binaries | `managed_queue`, `pubsub_tiers`; CI builds + runs both |
-| Soak | `tests/soak/soak_*.cyr` (4 files) | queue 500k ops, pubsub 2k topics, relay dedup+evict, heartbeat 100×20 + auto-evict | on-demand; all 4 clean under 6.7.24 at 2.13.1, natively and under `qemu-aarch64` |
-| **aarch64, cross-built** | every entry above via `cyrius build --aarch64 --no-deps <entry> build/<name>_aarch64 && qemu-aarch64 ./build/<name>_aarch64` | same counts (expanded 754 under qemu) | **CI since 2.12.2**: the four suites 25× each (five since 2.13.2), then fuzz and examples (`aarch64-qemu` job). Soaks and the benchmark binary by hand at most releases since 2.7.3 (last at 2.13.1 under 6.7.24). Loop the expanded suite 100× by hand after touching threads, hashmaps or timing: single green runs have hidden 1-in-100 timing defects three times (twice at 2.9.3, once at 2.13.1). Recipe in [`../guides/testing.md`](../guides/testing.md) |
+| Soak | `tests/soak/soak_*.cyr` (4 files) | queue 500k ops, pubsub 2k topics, relay dedup+evict, heartbeat 100×20 + auto-evict | on-demand; all 4 clean under 6.7.24 at 2.13.5, natively and under `qemu-aarch64` |
+| **aarch64, cross-built** | every entry above via `cyrius build --aarch64 --no-deps <entry> build/<name>_aarch64 && qemu-aarch64 ./build/<name>_aarch64` | same counts (expanded 775 under qemu) | **CI since 2.12.2**: the four suites 25× each (five since 2.13.2), then fuzz and examples (`aarch64-qemu` job). Soaks and the benchmark binary by hand at most releases since 2.7.3 (last at 2.13.1 under 6.7.24). Loop the expanded suite 100× by hand after touching threads, hashmaps or timing: single green runs have hidden 1-in-100 timing defects three times (twice at 2.9.3, once at 2.13.1). Recipe in [`../guides/testing.md`](../guides/testing.md) |
 
 ## Distribution bundles (5 profiles)
 
@@ -185,7 +185,7 @@ and prints the same on each (2.13.2).
 | stiva | dag, heartbeat, ipc | core |
 | ifran | (per `docs/guides/migration-ifran.md`) | core |
 | secureyeoman | (per `docs/guides/migration-secureyeoman.md`) | signed |
-| kiran | relay — `relay_new`, `relay_node_id`, `relay_broadcast`, from phase 9.1 of its port, which is under way | relay |
+| kiran | relay — `relay_new`, `relay_node_id`, `relay_broadcast`, and `relay_free` once it takes 2.13.5 | relay |
 
 > agnosai drives the relay from a 100-worker `sandhi_server_run_pooled` pool and
 > reported most of the 2.6.x relay defects. bote and libro sit in the same
@@ -199,6 +199,7 @@ and prints the same on each (2.13.2).
 
 | Tag | Date | Headline |
 |---|---|---|
+| 2.13.5 | 2026-12-30 | **A relay can be given back**, asked for by kiran: `relay_free`, and `counter_free` under it. A thousand relays with one broadcast each had kept 6,000 freelist blocks and 1,048,000 bump bytes; now a relay is on the freelist entirely, its locks in its own blocks, and freeing it leaves nothing. A relay that runs out of memory answers 0 where it crashed or ended the process. Additive, and a patch by the maintainer's decision ([semver.md](semver.md)). 1,839 assertions + 47 live. |
 | 2.13.4 | 2026-12-29 | **`encrypted_ipc_close` no longer hangs while another thread is sending.** A sender whose peer stopped reading holds the send mutex, which close waited for before the shutdown that would have ended the write; the same for a first send to a peer that never says hello. Close shuts down first, gives a send in progress 250 ms, and guards the descriptor so that two threads may close at once. No API change. 1,813 assertions + 47 live. |
 | 2.13.3 | 2026-12-29 | **Windows for every bundle.** queue, barrier and dag park through three functions over a futex or `WaitOnAddress`; the Redis, PostgreSQL and WebSocket modules make every socket call through `lib/net.cyr` (raw Linux numbers before: they built for Windows and failed there); `ipc_bind` / `_accept` / `_connect` answer `MAJRA_ERR_IPC` where there are no Unix sockets. Found on the way: on Windows `shutdown` wakes no parked thread, so closing an encrypted connection would have hung. All five suites run under wine in CI and passed on a real Windows machine. A Redis or PostgreSQL connect no longer keeps 16 bytes. No API change. 1,797 assertions + 47 live. |
 | 2.13.2 | 2026-12-29 | **The relay on Windows**: a fifth bundle, `dist/majra-relay.cyr`, with the relay and the five modules under it, asked for by kiran. No `src/` change and no new function. A suite of its own (106 assertions) runs on the shipped bundle on x86_64, aarch64 and, under wine, Windows, with the same output on each; a new CI job holds the Windows side. 1,783 assertions. |
