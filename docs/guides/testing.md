@@ -23,7 +23,8 @@ cyrius build --no-deps tests/test_core.tcyr        build/test_core        && ./b
 cyrius build --no-deps tests/test_backends.tcyr    build/test_backends    && ./build/test_backends
 cyrius build --no-deps tests/test_patra_queue.tcyr build/test_patra_queue && ./build/test_patra_queue
 
-# The relay bundle's suite on x86_64, aarch64 (qemu) and Windows (wine)
+# The suites of the two small bundles, relay and crew, on x86_64, aarch64 and riscv64 (qemu)
+# and Windows (wine)
 sh tests/relay-targets.sh
 
 # Every suite, fuzz harness and example on Windows: under wine, or on a real machine over ssh
@@ -45,16 +46,17 @@ cyrius build --no-deps tests/soak/soak_queue.cyr build/soak_queue && ./build/soa
 | Suite | File | Assertions | Coverage |
 |-------|------|-----------|----------|
 | Core | `src/main.cyr` | 205 | All 15 core modules + relay dedup, envelope-id entropy (non-zero *and* distinct), `_majra_sleep_ns` floor |
-| Expanded | `tests/test_core.tcyr` | 778 | Deep: queue lifecycle, pubsub patterns, DAG retry (outcome + elapsed backoff), fleet routing, circuit breaker, integration, multi-threaded barrier (proves blocking, not just a counter), concurrency + wildcard-alignment, relay / ratelimit / priority-queue regressions. Per-release additions: CHANGELOG.md |
-| Backends | `tests/test_backends.tcyr` | 632 | base64, SHA-1, AES-256-GCM, signed envelopes, admin endpoint, WebSocket, RESP, PG wire, SCRAM-SHA-256 (RFC 7677 vector, a fake SCRAM server) and PG over TLS (fixture CA, `tests/fixtures/`) |
+| Expanded | `tests/test_core.tcyr` | 849 | Deep: queue lifecycle, pubsub patterns, DAG retry (outcome + elapsed backoff), fleet routing, circuit breaker, integration, multi-threaded barrier (proves blocking, not just a counter), 40 calls and a workflow refused each of their memory blocks in turn (2.14.0), concurrency + wildcard-alignment, relay / ratelimit / priority-queue regressions. Per-release additions: CHANGELOG.md |
+| Backends | `tests/test_backends.tcyr` | 657 | base64, SHA-1, AES-256-GCM, signed envelopes, admin endpoint, WebSocket, RESP, PG wire, SCRAM-SHA-256 (RFC 7677 vector, a fake SCRAM server) and PG over TLS (fixture CA, `tests/fixtures/`) |
 | Patra queue | `tests/test_patra_queue.tcyr` | 113 | Durable enqueue / priority dequeue / complete / counts / reopen persistence, pre-2.6.9 STR files, a corrupt TEXT ref failed so the job behind it is delivered, open/close bump growth, a failed page read inside an enqueue that must leave the file as it was, one handle shared by three threads (watchdog-guarded), three writers on three files during opens of a fourth (refused vs lost told apart) |
-| Relay bundle | `tests/test_relay_bundle.tcyr` | 111 | `dist/majra-relay.cyr` as a consumer gets it, on three targets: sending, a full subscriber, unsubscribe and closed channels, every rule of `relay_receive`, gaps, eviction, two nodes, two sending threads with a waiting reader, two receiving threads, the clocks, ids, namespaces, hooks and errors under it, no bump memory kept by steady traffic, and nothing kept by a relay that is freed. See [Windows](#windows-the-relay-bundle-under-wine) |
-| Live | `tests/test_live.tcyr` | 47 | 7 Redis + 6 PostgreSQL test functions (SCRAM and TLS since 2.13.0) in `tests/test_live.tcyr`. **CI-only** — needs Redis on :6379 + PostgreSQL on :5432, so a dev-box "full matrix" run is 1,839, not 1,886 |
-| **Total** | | **1,886** (1,839 CI + 47 live) | |
+| Relay bundle | `tests/test_relay_bundle.tcyr` | 111 | `dist/majra-relay.cyr` as a consumer gets it, on four targets: sending, a full subscriber, unsubscribe and closed channels, every rule of `relay_receive`, gaps, eviction, two nodes, two sending threads with a waiting reader, two receiving threads, the clocks, ids, namespaces, hooks and errors under it, no bump memory kept by steady traffic, and nothing kept by a relay that is freed. See [Windows](#windows) |
+| Crew | `tests/test_crew.tcyr` | 44 | `dist/majra-crew.cyr` the same way: every task of 3,200 jobs done once by 1 to 64 threads, jobs of any size, two tasks that have to run at the same time, 2,000 jobs that each read what the last one wrote, a job within a task, two threads with one crew, waking and sleeping, and nothing kept, also when memory or threads are refused |
+| Live | `tests/test_live.tcyr` | 48 | 7 Redis + 6 PostgreSQL test functions (SCRAM and TLS since 2.13.0) in `tests/test_live.tcyr`. **CI-only** — needs Redis on :6379 + PostgreSQL on :5432, so a dev-box "full matrix" run is 1,979, not 2,027 |
+| **Total** | | **2,027** (1,979 CI + 48 live) | |
 
-Every non-live suite, fuzz harness, soak, example and the benchmark binary also passes cross-built for aarch64 under `qemu-aarch64` (since 2.7.3; re-verified at 2.9.3 under 6.6.20, at 2.10.0 under 6.7.9, at 2.10.1, 2.11.0 and 2.12.0, at 2.12.1 under 6.7.18, and at 2.13.1 under 6.7.24 — the expanded suite reports three fewer there (754 at 2.13.3), its one x86-only test carrying three asserts). Since 2.12.2 CI runs the suites (25× each; the relay bundle's since 2.13.2), the fuzz harnesses and the examples there on every push; soaks and the benchmark binary stay by hand — see [aarch64 cross-build](#aarch64-cross-build-qemu-user) below.
+Every non-live suite, fuzz harness, soak, example and the benchmark binary also passes cross-built for aarch64 under `qemu-aarch64` (since 2.7.3; re-verified at 2.9.3 under 6.6.20, at 2.10.0 under 6.7.9, at 2.10.1, 2.11.0 and 2.12.0, at 2.12.1 under 6.7.18, and at 2.13.1 under 6.7.24 — the expanded suite reports three fewer there (846 at 2.14.0), its one x86-only test carrying three asserts). Since 2.12.2 CI runs the suites (25× each; the relay bundle's since 2.13.2), the fuzz harnesses and the examples there on every push, and since 2.14.0 all of it for riscv64 under `qemu-riscv64` as well; soaks and the benchmark binary stay by hand — see [aarch64 cross-build](#aarch64-cross-build-qemu-user) below.
 
-`test_patra_queue` was split out at 2.4.0 to stay under the then-16384 cc5 fixup cap (patra pulls sakshi + io + fs transitively); the table starts at 1,048,576 entries and grows on demand at the 6.7.24 pin (growable since cyrius 6.2.0), and the split is kept as documented architecture.
+`test_patra_queue` was split out at 2.4.0 to stay under the then-16384 cc5 fixup cap (patra pulls sakshi + io + fs transitively); the table starts at 1,048,576 entries and grows on demand at the 6.8.9 pin (growable since cyrius 6.2.0), and the split is kept as documented architecture.
 
 ## Test Categories
 
@@ -90,21 +92,38 @@ cyrius bench
 cyrius build --no-deps benches/bench_all.bcyr build/bench_all && ./build/bench_all
 ```
 
-20 benchmarks covering: envelope creation, priority queue, pattern matching (4 variants), pubsub publish, direct channel, heartbeat, fleet stats, rate limiting, relay send, barrier cycle, circuit breaker, counter increment, managed-queue lifecycle and 4-producer enqueue (the last two since 2.8.2), and one `ratelimit_evict_to` pressure sweep — 256 fresh keys trimmed back to a 4,096 cap, timed per sweep (since 2.12.0).
+22 benchmarks covering: envelope creation, priority queue, pattern matching (4 variants), pubsub publish, direct channel, heartbeat, fleet stats, rate limiting, relay send, barrier cycle, circuit breaker, counter increment, managed-queue lifecycle and 4-producer enqueue (the last two since 2.8.2), and one `ratelimit_evict_to` pressure sweep — 256 fresh keys trimmed back to a 4,096 cap, timed per sweep (since 2.12.0), and an empty job of a crew of two and of eight threads (2.14.0).
+
+## The suites built three other ways
+
+CI builds and runs every suite, and the fuzz harnesses, a second to fourth time (since 2.14.0):
+
+```bash
+CYRIUS_POISON=1  cyrius build --no-deps tests/test_core.tcyr build/test_core_p && ./build/test_core_p
+CYRIUS_BOUNDS=1  cyrius build --no-deps tests/test_core.tcyr build/test_core_b && ./build/test_core_b
+CYRIUS_RELEASE=1 cyrius build --no-deps tests/test_core.tcyr build/test_core_r && ./build/test_core_r
+cyrius fuzz --poison
+```
+
+- **`CYRIUS_POISON=1`** fills a freed block and holds it back before it is given out again, so a use after free, a second free or a write past a block ends the program. It needs address space: raise `ulimit -v`. A test that rests on a freed block's address coming back runs through `_where_blocks_come_back`, which switches the holding back off for it.
+- **`CYRIUS_BOUNDS=1`** checks subscripts of typed arrays. majra reads most memory with `load64`, which it does not see.
+- **`CYRIUS_RELEASE=1`** is the optimized build, which a consumer may ship.
 
 ## Soak tests
 
 `tests/soak/` holds on-demand stress tests. Not in CI; run before releases or when a code change could plausibly affect a primary state machine. Each soak file is standalone: `fn main()`, returns 0 on pass, non-zero on invariant violation. See `tests/soak/README.md` for conventions and known limitations (bump-allocator-bounded iteration counts).
 
 Currently shipped (all four are run before a release, not in CI):
-- `soak_queue.cyr` — 5k ops (1k rounds × 5 jobs) managed-queue lifecycle; asserts `mq_total_completed`, `mq_job_count`, and per-round `queued_count`/`running_count` invariants.
+- `soak_queue.cyr` — 500k ops (100,000 rounds × 5 jobs) managed-queue lifecycle; asserts `mq_total_completed`, `mq_job_count`, and per-round `queued_count`/`running_count` invariants.
 - `soak_pubsub.cyr` — 2000 distinct topics through `pubsub_new` + topic-map growth + subscribe + publish dispatch.
 - `soak_relay.cyr` — relay dedup correctness + eviction under the `max_dedup` cap; 20 senders × 50 msgs × 2 passes, then a 200-sender eviction phase.
 - `soak_heartbeat.cyr` — register / heartbeat / deregister cycles + auto-eviction; 100 nodes × 20 heartbeats, then an offline-timeout phase.
 
 ## aarch64 cross-build (qemu-user)
 
-CI cross-builds the five suites for aarch64 and agnos (a gate that fails on syscall / symbol diagnostics) and, since 2.12.2, **runs** the aarch64 builds under `qemu-user` (a pinned 11.1.3 since 2.12.3, below): the `aarch64-qemu` job loops each suite 25×, then runs the fuzz harnesses and examples once. The soaks and the benchmark binary are not in it, so run the recipe below before a release and after touching anything that issues a syscall. cyrius's aarch64 backend renumbers 83 source numbers at the 6.7.24 pin (62 x86_64 numbers plus 21 ≥1000 private aliases; 82 from 6.6.20 to 6.7.18; 68 at 6.6.9, 60 at 6.6.6, 44 at 6.6.4 — 6.6.5 routed `nanosleep` 35 and `sendto` 44 among fourteen more; per-tag detail in cyrius-quirks.md #9) and passes every other number through **verbatim**, so a stray x86_64 number is not a build error — it is a different, valid syscall. Through 2.7.2 majra shipped three of them (fchmod 91 → capset, getrandom 318 → ENOSYS, nanosleep 35 → unlinkat) and two built without a warning on any toolchain (CHANGELOG.md § [2.7.3]), which is why a build-only `--aarch64` step proves little here (it catches a `var SYS_*` that redefines a stdlib name, like the 318 site, but not a raw literal or a uniquely named constant, like 35 and 91): **the binaries have to run.**
+All of this holds for riscv64 too, with `--riscv64` and `qemu-riscv64`. There a stray x86_64 number answers -38, if the compiler has no translation for it.
+
+CI cross-builds the six suites for aarch64, riscv64 and agnos (a gate that fails on syscall / symbol diagnostics) and, since 2.12.2, **runs** the aarch64 builds under `qemu-user` (a pinned 11.1.3 since 2.12.3, below), the riscv64 ones since 2.14.0: the `qemu-user` job loops each suite 25×, then runs the fuzz harnesses and examples once. The soaks and the benchmark binary are not in it, so run the recipe below before a release and after touching anything that issues a syscall. cyrius's aarch64 backend renumbers 83 source numbers at the 6.7.24 pin (62 x86_64 numbers plus 21 ≥1000 private aliases; 82 from 6.6.20 to 6.7.18; 68 at 6.6.9, 60 at 6.6.6, 44 at 6.6.4 — 6.6.5 routed `nanosleep` 35 and `sendto` 44 among fourteen more; per-tag detail in cyrius-quirks.md #9) and passes every other number through **verbatim**, so a stray x86_64 number is not a build error — it is a different, valid syscall. Through 2.7.2 majra shipped three of them (fchmod 91 → capset, getrandom 318 → ENOSYS, nanosleep 35 → unlinkat) and two built without a warning on any toolchain (CHANGELOG.md § [2.7.3]), which is why a build-only `--aarch64` step proves little here (it catches a `var SYS_*` that redefines a stdlib name, like the 318 site, but not a raw literal or a uniquely named constant, like 35 and 91): **the binaries have to run.**
 
 `qemu-aarch64` comes from the distro's `qemu-user` package (Arch: `qemu-user`, installs `/usr/bin/qemu-aarch64`). **It must be qemu 11.1.0 or later, or 11.0.4 or later.** Older releases, Ubuntu 24.04's 8.2.2 among them, race the buffer check qemu makes on every syscall against another thread's `munmap`. They fail a valid `read` or `write` with `EFAULT` (qemu `e03b7dac65`). The patra-queue stall test hits that about once in 1,500 runs, as one refused enqueue ("every enqueue on … returned an id"). CI therefore installs Debian's static 11.1.3, hash-pinned, rather than the runner's package (CHANGELOG § [2.12.3]). `qemu-aarch64 -strace` prints each syscall with its result: the way to tell an emulator `EFAULT` from a real failure. The same `lib/` serves both arches — `--aarch64` selects the peer stdlib and the emitter — so no second `lib sync`.
 
@@ -188,13 +207,13 @@ cyrius binaries carry no symbol table, so gdb shows every frame as `?? ()`. The 
 Every bundle runs on Windows since 2.13.3. Two scripts hold them to it, here and in CI's `windows-wine` job:
 
 ```bash
-sh tests/windows.sh                            # five suites, three fuzz harnesses, two examples, under wine
+sh tests/windows.sh                            # six suites, three fuzz harnesses, two examples, under wine
 LOOPS=10 sh tests/windows.sh                   # the suites ten times, as CI does
 sh tests/windows.sh <ssh-host>                 # the same programs on a real Windows machine
-LOOPS=25 sh tests/relay-targets.sh windows     # the relay bundle, compared with the x86_64 run byte for byte
+LOOPS=25 sh tests/relay-targets.sh windows     # the relay and crew bundles, compared with the x86_64 run byte for byte
 ```
 
-`windows.sh` fails if any bundle uses a name Windows lacks, if a build prints a warning (an undefined function is only a warning in cyrius, and a trap when it is called), or if a program does not exit 0 with `0 failed`. `relay-targets.sh` also fails if the committed bundle is not what `src/` makes, or if one byte of output differs from x86_64's; so that suite must not print what depends on the target, the clock or the thread schedule.
+`windows.sh` fails if any bundle uses a name Windows lacks, if a build prints a warning (an undefined function is only a warning in cyrius, and a trap when it is called), or if a program does not exit 0 with `0 failed`. `relay-targets.sh` also fails if the committed bundle is not what `src/` makes, or if one byte of output differs from x86_64's; so those two suites must not print what depends on the target, the clock or the thread schedule.
 
 **Wine is not Windows**, and CI has only wine (Ubuntu 24.04's 9.0; its note that wine32 is missing is harmless, the programs are 64-bit). So run `sh tests/windows.sh <ssh-host>` before a release that touched threads, sockets or files. The host needs OpenSSH and PowerShell. Everything goes to one new directory in the remote user's temp directory and is removed at the end; a program is stopped after 60 s. The live suite's Windows build is run by hand too, against the servers of [Live Test Setup](#live-test-setup): `cyrius build --win --no-deps tests/test_live.tcyr build/test_live.exe && wine build/test_live.exe`.
 
@@ -206,13 +225,23 @@ What a test has to know about Windows:
 
 The queue suite syncs every write and is timed. It fails on any target when its files are on a slow disk: at 42 ms per synced write, the Linux build failed as well. The scripts work in `$TMPDIR` or `/tmp`.
 
-## agnos cross-build
+## agnos
 
-All five suites cross-build with `--agnos` (CI's cross-build gate), `backends` and `patra-queue` since 2.12.2: they call `lib/io.cyr`'s `xunlink` / `xstat`, a local `_tb_lstat`, and the peers' `sys_socketpair` / `sys_fcntl` / `sys_recvfrom` / `sys_getsockname` / `sys_exit_group` wrappers, where they had Linux arities and `SYS_*` names the agnos peer does not declare. Nothing here runs agnos binaries, so the column proves linking only — and the IPC and socketpair tests would fail there by design (`ipc_bind` fails closed; the peer's `sys_socketpair` returns -38).
+All six suites cross-build with `--agnos` (CI's cross-build gate). CI has no agnos to run them on, so there the column proves linking only.
+
+**By hand they ran for the first time at 2.14.0**, on agnos 1.59.2 in QEMU (KVM, four processors, an NVMe disk with an ext2 partition): each program is a file in `/bin` of the image, started with `run /bin/<name>` at the shell, and its output is read from the serial port.
+
+| Suite | There |
+|---|---|
+| Core, expanded, relay bundle, crew | clean: 205, 849, 111 and 44, the crew with one processor too. Threads, the futex and the channels are the kernel's, so agnos has to be 1.58.0 or newer |
+| Patra queue | right about every file, but three rows with a time limit fail: a synced write takes 33 ms there, against 0.1 on Linux in memory |
+| Backends | stops at the first test that wants `sys_socketpair`, which answers -38. Its helpers have to take a loopback connection, as on Windows: [roadmap](../development/roadmap.md) |
+
+The machine has 48 places for all its processes and threads, so a crew of 64 comes out smaller, and the test with a thousand waiting threads has 30 there.
 
 ## Compiler Limitations
 
-Cyrius's fixup table at the 6.7.24 pin starts at 1,048,576 forward references and grows ×2 on demand (8192 on cc3, 16384 across the cc5 5.x line; growable since 6.2.0). Large test entry points that aggregate many src modules are no longer near it — `test_patra_queue` was split out under the 16384 cap and the split is kept as documented architecture — but the advice stands: if adding significant new test code causes a "fixup table full" error, create a new `.tcyr` entry point scoped to what you're testing.
+Cyrius's fixup table at the 6.8.9 pin starts at 1,048,576 forward references and grows ×2 on demand (8192 on cc3, 16384 across the cc5 5.x line; growable since 6.2.0). Large test entry points that aggregate many src modules are no longer near it — `test_patra_queue` was split out under the 16384 cap and the split is kept as documented architecture — but the advice stands: if adding significant new test code causes a "fixup table full" error, create a new `.tcyr` entry point scoped to what you're testing.
 
 ## Live Test Setup
 

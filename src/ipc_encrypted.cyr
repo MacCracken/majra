@@ -61,9 +61,11 @@ fn _b64_decode_byte(ch) {
     return -1;
 }
 
+# Returns an fl_alloc'd cstr (the caller frees it), or 0 when no memory is left.
 fn majra_base64_encode(data, len) {
     var out_len = ((len + 2) / 3) * 4;
     var out = fl_alloc(out_len + 1);
+    if (out == 0) { return 0; }
     var si = 0;
     var di = 0;
     while (si < len) {
@@ -132,6 +134,7 @@ fn majra_base64_decode(data, len) {
     }
     store8(out + di, 0);
     var result = fl_alloc(16);
+    if (result == 0) { fl_free(out); return 0; }
     store64(result, out);
     store64(result + 8, di);
     return result;
@@ -263,7 +266,7 @@ fn _eipc_derive_session(e) {
     var blk = load64(e + 8);
     if (load64(blk + 128) == 2) { return 0; }
     # The hello is written at construction; retry here if that write failed
-    # (a handle built on a descriptor that was not yet a socket, say).
+    # (the handle was built before its descriptor was a socket, say).
     if (load64(blk + 128) == 0) {
         if (_eipc_send_hello(load64(e), load64(e + 40), blk + 96) != 0) { return -1; }
         store64(blk + 128, 1);
@@ -349,8 +352,9 @@ fn encrypted_ipc_new(ipc_fd, key_ptr, role) {
     if (_eipc_draw_salt(blk) != 0) { fl_free(blk); fl_free(e); return 0; }
     # The PSK is the HKDF input now, not the working key: the working key at
     # +0 stays zero until the handshake derives it (2.9.0).
-    memcpy(blk + 64, key_ptr, 32);
+    # ⚠ Copied last: a block given back before this holds no key.
     if (_eipc_draw_bytes(blk + 96, 16) != 0) { fl_free(blk); fl_free(e); return 0; }
+    memcpy(blk + 64, key_ptr, 32);
     store64(blk + 32, load64(blk + 56));
     store64(blk + 56, 0);
     store64(blk + 48, mutex_new());
@@ -675,8 +679,13 @@ fn encrypted_ipc_recv(e) {
     var ct = raw + AES_GCM_NONCE_SIZE;
     var ct_len = raw_len - AES_GCM_NONCE_SIZE - AES_GCM_TAG_SIZE;
     var tag = raw + AES_GCM_NONCE_SIZE + ct_len;
+    # Both blocks before the frame is opened: no message is decrypted and counted
+    # as received that could not be handed out.
     var pt = fl_alloc(ct_len + 1);
-    if (pt == 0) {
+    var result = fl_alloc(16);
+    if (pt == 0 || result == 0) {
+        fl_free(result);
+        fl_free(pt);
         fl_free(raw);
         fl_free(frame_ptr);
         mutex_unlock(kmtx);
@@ -688,6 +697,7 @@ fn encrypted_ipc_recv(e) {
         # Tag mismatch — AEAD contract says do NOT leak plaintext.
         # aes_gcm_decrypt already zeroes pt on failure, but belt-and-braces:
         memset(pt, 0, ct_len);
+        fl_free(result);
         fl_free(pt);
         fl_free(raw);
         fl_free(frame_ptr);
@@ -705,7 +715,6 @@ fn encrypted_ipc_recv(e) {
     fl_free(frame_ptr);
     mutex_unlock(mtx);
 
-    var result = fl_alloc(16);
     store64(result, ct_len);
     store64(result + 8, pt);
     return Ok(result);

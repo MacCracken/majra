@@ -24,15 +24,26 @@
 #   offset 40: total_rejected(i64) — counter ptr
 #   offset 48: total_evicted (i64) — counter ptr
 
+# Returns 0 when no memory is left.
 fn ratelimit_new(rate_x1000, burst) {
     var rl = fl_alloc(56);
+    var allowed = counter_new();
+    var rejected = counter_new();
+    var evicted = counter_new();
+    if (rl == 0 || allowed == 0 || rejected == 0 || evicted == 0) {
+        counter_free(evicted);
+        counter_free(rejected);
+        counter_free(allowed);
+        fl_free(rl);
+        return 0;
+    }
     store64(rl, rate_x1000);
     store64(rl + 8, burst * 1000);
     store64(rl + 16, map_new());
     store64(rl + 24, mutex_new());
-    store64(rl + 32, counter_new());
-    store64(rl + 40, counter_new());
-    store64(rl + 48, counter_new());
+    store64(rl + 32, allowed);
+    store64(rl + 40, rejected);
+    store64(rl + 48, evicted);
     return rl;
 }
 
@@ -44,9 +55,11 @@ fn ratelimit_new(rate_x1000, burst) {
 # derives its key per request (a header, a peer address, a token), often into a
 # per-request arena that is reset moments later, which leaves the map probing
 # freed bytes. Own the copy on the same freelist as the bucket it keys.
+# 0 when no memory is left.
 fn _ratelimit_key_own(key) {
     var n = strlen(key);
     var p = fl_alloc(n + 1);
+    if (p == 0) { return 0; }
     memcpy(p, key, n);
     store8(p + n, 0);
     return p;
@@ -103,6 +116,8 @@ fn _ratelimit_projected(rl, bucket_ptr, now) {
 # holding a `Str` must pass `str_cstr(s)`, not `s`.
 # Returns 1 (allowed) or 0 (rejected). A null `rl` or `key` is rejected — a
 # null key reached strlen(0) via map_get / _ratelimit_key_own and SIGSEGVed.
+# So is a new key that there is no memory to remember, and it counts as rejected:
+# a limiter that cannot count must not let everybody in.
 fn ratelimit_check(rl, key) {
     if (rl == 0 || key == 0) { return 0; }
     var rate_x1000 = load64(rl);
@@ -124,11 +139,19 @@ fn ratelimit_check(rl, key) {
     if (bucket_ptr == 0) {
         # New key: start with full burst (TokenBucket layout at the top).
         bucket_ptr = fl_alloc(40);
+        var own = _ratelimit_key_own(key);
+        if (bucket_ptr == 0 || own == 0) {
+            fl_free(own);
+            fl_free(bucket_ptr);
+            counter_inc(load64(rl + 40));
+            mutex_unlock(mtx);
+            return 0;
+        }
         store64(bucket_ptr, burst_x1000);
         store64(bucket_ptr + 8, now);
         store64(bucket_ptr + 16, 0);
         store64(bucket_ptr + 24, 0);
-        map_set(buckets, _ratelimit_key_own(key), bucket_ptr);
+        map_set(buckets, own, bucket_ptr);
     }
     store64(bucket_ptr + 32, now);
 
@@ -446,8 +469,10 @@ fn ratelimit_evict_to(rl, max_keys) {
 #   offset  8: total_rejected
 #   offset 16: active_keys
 #   offset 24: total_evicted — cumulative, across every sweep
+# 0 when no memory is left.
 fn ratelimit_stats(rl) {
     var s = fl_alloc(32);
+    if (s == 0) { return 0; }
     store64(s, counter_get(load64(rl + 32)));
     store64(s + 8, counter_get(load64(rl + 40)));
     store64(s + 16, map_size(load64(rl + 16)));
@@ -526,16 +551,25 @@ fn ratelimit_stats_free(s) {
 #   offset 40: total_rejected(i64) — counter ptr
 
 # window_ns must be > 0: sliding_window_check divides by it, and a zero-length
-# window is a SIGFPE that kills the process. Returns 0 for an invalid config.
+# window is a SIGFPE that kills the process. Returns 0 for an invalid config,
+# and when no memory is left.
 fn sliding_window_new(max_requests, window_ns) {
     if (window_ns <= 0) { return 0; }
     var sw = fl_alloc(48);
+    var allowed = counter_new();
+    var rejected = counter_new();
+    if (sw == 0 || allowed == 0 || rejected == 0) {
+        counter_free(rejected);
+        counter_free(allowed);
+        fl_free(sw);
+        return 0;
+    }
     store64(sw, map_new());
     store64(sw + 8, max_requests);
     store64(sw + 16, window_ns);
     store64(sw + 24, mutex_new());
-    store64(sw + 32, counter_new());
-    store64(sw + 40, counter_new());
+    store64(sw + 32, allowed);
+    store64(sw + 40, rejected);
     return sw;
 }
 
@@ -621,7 +655,8 @@ fn sliding_window_table_size(sw) {
     return n;
 }
 
-# Returns 1 (allowed) or 0 (rejected); a null `sw` or `key` is rejected.
+# Returns 1 (allowed) or 0 (rejected); a null `sw` or `key` is rejected, and so is
+# a new key that there is no memory to remember (see ratelimit_check).
 fn sliding_window_check(sw, key) {
     if (sw == 0 || key == 0) { return 0; }
     var windows = load64(sw);
@@ -637,12 +672,20 @@ fn sliding_window_check(sw, key) {
     var wc_ptr = map_get(windows, key);
     if (wc_ptr == 0) {
         wc_ptr = fl_alloc(32);
+        # Owned for the same reason as `ratelimit_check`: the entry outlives the
+        # caller's key until sliding_window_evict_stale removes it.
+        var own = _ratelimit_key_own(key);
+        if (wc_ptr == 0 || own == 0) {
+            fl_free(own);
+            fl_free(wc_ptr);
+            counter_inc(load64(sw + 40));
+            mutex_unlock(mtx);
+            return 0;
+        }
         store64(wc_ptr, 0);
         store64(wc_ptr + 8, 0);
         store64(wc_ptr + 16, now);
-        # Owned for the same reason as `ratelimit_check`: the entry outlives the
-        # caller's key until sliding_window_evict_stale removes it.
-        map_set(windows, _ratelimit_key_own(key), wc_ptr);
+        map_set(windows, own, wc_ptr);
     }
     store64(wc_ptr + 24, now);
 

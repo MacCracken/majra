@@ -33,51 +33,25 @@ enum _IpcPe {
 }
 #endif
 
-# Linux x86_64 syscall numbers for networking.
+# socket, connect, bind, listen and sendto go through the peers' own wrappers
+# (lib/syscalls_linux_common.cyr, on every Linux and macOS) since 2.14.0. Until
+# then they were raw x86_64 numbers here, for the stdlib named none of them when
+# this file was written; the send had one number for each processor, and riscv64
+# had none, so no bundle with this module built there.
 #
-# These five are rows in the aarch64 backend's ESYSXLAT renumbering table
-# (41→198, 42→203, 43→202, 49→200, 50→201 — decoded from the 6.6.4 emitter,
-# unchanged in the 6.6.6 one, which routes 60 source numbers where 6.6.4
-# routed 44), so they issue the right syscall on both Linux arches. They are
-# kept as target-neutral `_SYS_*` names rather than the peers' `SYS_SOCKET`
-# etc. because the agnos and Windows peers do not declare those. Issued only where
-# `_MAJRA_UNIX_SOCKETS` is defined, except shutdown.
-#
-# ⚠ `fchmod` (91) was NOT a row and so ran as capset(2) on aarch64-Linux —
-# every `ipc_bind` failed there. It goes through the per-target `sys_fchmod`
-# wrapper now (see `ipc_bind`); do not re-add a `var _SYS_FCHMOD` here.
-# `sys_fchmod` exists on the two Linux peers and macOS (all via
-# `lib/syscalls_linux_common.cyr`), which is where the arms that use it compile.
-var _SYS_SOCKET = 41;
-var _SYS_CONNECT = 42;
-var _SYS_ACCEPT = 43;
-var _SYS_BIND = 49;
-var _SYS_LISTEN = 50;
+# ⚠ Do not go back to numbers. `fchmod` was one (91): on aarch64 it ran as
+# capset(2), and every `ipc_bind` failed there until 2.7.3.
 var _SOCK_STREAM = 1;
 var _AF_UNIX = 1;
-# shutdown(2): 48 is also an ESYSXLAT row (48→210). On agnos 48 is
-# SYS_SOCK_SEND, so `_ipc_shutdown` never issues it there.
+# shutdown(2) is the one call the stdlib names only in lib/net.cyr, which this
+# bundle does not take in. x86_64's number: the compiler turns it into the
+# target's own on aarch64, riscv64 and macOS. On agnos 48 is SYS_SOCK_SEND, so
+# `_ipc_shutdown` never issues it there.
 var _SYS_SHUTDOWN = 48;
 var _SHUT_RDWR = 2;
-# Linux SOCK_CLOEXEC — same value on both Linux arches. Darwin rejects it in
+# Linux SOCK_CLOEXEC — same value on every Linux. Darwin rejects it in
 # socket(2)'s type argument, so macOS sets FD_CLOEXEC with fcntl instead.
 var _SOCK_CLOEXEC = 524288;
-
-# sendto(2) is spelled per arch (sakshi does the same). Through cyrius 6.6.4
-# it had to be: 44 was NOT an ESYSXLAT row, and raw 44 is fstatfs on aarch64.
-# 6.6.5 added a `sendto 44→206` row, so a bare 44 would now be routed too —
-# the per-arch form stays because it is correct under BOTH toolchains (206 is
-# no row's source number, so nothing re-translates it) and a consumer builds
-# the bundle under its own pin, not majra's. Used only on Linux — see
-# `_ipc_write_full`.
-#ifdef CYRIUS_TARGET_LINUX
-#ifdef CYRIUS_ARCH_X86
-var _IPC_SYS_SENDTO = 44;
-#endif
-#ifdef CYRIUS_ARCH_AARCH64
-var _IPC_SYS_SENDTO = 206;
-#endif
-#endif
 var _MSG_NOSIGNAL = 16384;
 
 # Largest frame either direction will accept or emit. The receive side always
@@ -172,10 +146,10 @@ fn _ipc_socket() {
     return -1;
     #endif
     #ifdef CYRIUS_TARGET_LINUX
-    return syscall(_SYS_SOCKET, _AF_UNIX, _SOCK_STREAM | _SOCK_CLOEXEC, 0);
+    return sys_socket(_AF_UNIX, _SOCK_STREAM | _SOCK_CLOEXEC, 0);
     #endif
     #ifdef CYRIUS_TARGET_MACOS
-    var fd = syscall(_SYS_SOCKET, _AF_UNIX, _SOCK_STREAM, 0);
+    var fd = sys_socket(_AF_UNIX, _SOCK_STREAM, 0);
     if (fd >= 0) { _ipc_fd_harden(fd); }
     return fd;
     #endif
@@ -232,13 +206,13 @@ fn _ipc_clear_stale(path, sa) {
     #ifdef CYRIUS_TARGET_LINUX
     # Non-blocking (SOCK_NONBLOCK 2048): a live listener with a full backlog
     # would otherwise park this connect until it accepts. -EAGAIN counts as live.
-    probe = syscall(_SYS_SOCKET, _AF_UNIX, _SOCK_STREAM | _SOCK_CLOEXEC | 2048, 0);
+    probe = sys_socket(_AF_UNIX, _SOCK_STREAM | _SOCK_CLOEXEC | 2048, 0);
     #endif
     #ifndef CYRIUS_TARGET_LINUX
     probe = _ipc_socket();
     #endif
     if (probe < 0) { return -1; }
-    var cr = syscall(_SYS_CONNECT, probe, sa, _sockaddr_un_len(path));
+    var cr = sys_connect(probe, sa, _sockaddr_un_len(path));
     syscall(SYS_CLOSE, probe);
     var refused = -111;                             # Linux ECONNREFUSED
     #ifdef CYRIUS_TARGET_MACOS
@@ -252,8 +226,7 @@ fn _ipc_clear_stale(path, sa) {
 
 # IPC Server: bind to a Unix socket path, listen.
 # Where there are no Unix sockets the three connection-establishing fns fail
-# closed. That also keeps the raw Linux socket numbers (41/42/43/49/50, which
-# mean sleep_ms/kbscan/spawn_path/... on agnos) off those targets.
+# closed.
 fn ipc_bind(path) {
     #ifndef _MAJRA_UNIX_SOCKETS
     return Err(MAJRA_ERR_IPC);
@@ -294,11 +267,11 @@ fn ipc_bind(path) {
         fl_free(sa);
         return Err(MAJRA_ERR_IPC);
     }
-    var ret = syscall(_SYS_BIND, fd, sa, _sockaddr_un_len(path));
+    var ret = sys_bind(fd, sa, _sockaddr_un_len(path));
     fl_free(sa);
     # Every one of these paths used to leak both the fd and the sockaddr.
     if (ret < 0) { syscall(SYS_CLOSE, fd); return Err(MAJRA_ERR_IPC); }
-    ret = syscall(_SYS_LISTEN, fd, 128);
+    ret = sys_listen(fd, 128);
     if (ret < 0) { syscall(SYS_CLOSE, fd); sys_unlink(path); return Err(MAJRA_ERR_IPC); }
     return Ok(fd);
     #endif
@@ -330,7 +303,7 @@ fn ipc_connect(path) {
     if (sa == 0) { return Err(MAJRA_ERR_IPC); }
     var fd = _ipc_socket();
     if (fd < 0) { fl_free(sa); return Err(MAJRA_ERR_IPC); }
-    var ret = syscall(_SYS_CONNECT, fd, sa, _sockaddr_un_len(path));
+    var ret = sys_connect(fd, sa, _sockaddr_un_len(path));
     fl_free(sa);
     if (ret < 0) { syscall(SYS_CLOSE, fd); return Err(MAJRA_ERR_IPC); }
     return Ok(fd);
@@ -353,7 +326,7 @@ fn _ipc_write_full(fd, buf, len) {
         var w = -88;
         #ifdef CYRIUS_TARGET_LINUX
         if (use_send == 1) {
-            w = syscall(_IPC_SYS_SENDTO, fd, buf + total, len - total, _MSG_NOSIGNAL, 0, 0);
+            w = sys_sendto(fd, buf + total, len - total, _MSG_NOSIGNAL, 0, 0);
             if (w == -88) { use_send = 0; }         # ENOTSOCK: a pipe or file
         }
         #endif
@@ -462,4 +435,5 @@ fn ipc_close(fd) {
     #else
     syscall(SYS_CLOSE, fd);
     #endif
+    return 0;
 }

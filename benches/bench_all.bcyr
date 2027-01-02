@@ -37,6 +37,7 @@ include "src/pubsub.cyr"
 include "src/relay.cyr"
 include "src/barrier.cyr"
 include "src/transport.cyr"
+include "src/crew.cyr"
 
 # mq_enqueue_4producers worker: arg = jobs to enqueue into the shared queue.
 var _bench_mq = 0;
@@ -48,6 +49,9 @@ fn _bench_mq_producer(n) {
     }
     return 0;
 }
+
+# An empty task, for what a job costs beside its work.
+fn _bench_nothing(with, task) { return 0; }
 
 fn main() {
     alloc_init();
@@ -322,6 +326,33 @@ fn main() {
     thread_join(t4);
     bench_batch_stop(b, N);
     vec_push(benches, b);
+
+    # --- Crew: an empty job of as many tasks as there are threads ---
+    var c2 = majra_crew_new(2);
+    majra_crew_up(c2);
+    b = bench_new("crew_do_2");
+    bench_batch_start(b);
+    i = 0;
+    while (i < N) {
+        majra_crew_do(c2, &_bench_nothing, 0, 2);
+        i = i + 1;
+    }
+    bench_batch_stop(b, N);
+    vec_push(benches, b);
+    majra_crew_drop(c2);
+
+    var c8 = majra_crew_new(8);
+    majra_crew_up(c8);
+    b = bench_new("crew_do_8");
+    bench_batch_start(b);
+    i = 0;
+    while (i < N) {
+        majra_crew_do(c8, &_bench_nothing, 0, 8);
+        i = i + 1;
+    }
+    bench_batch_stop(b, N);
+    vec_push(benches, b);
+    majra_crew_drop(c8);
 
     # --- Report ---
     bench_report_all(benches);

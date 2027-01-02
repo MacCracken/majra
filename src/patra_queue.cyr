@@ -22,7 +22,10 @@
 #   0=queued, 1=running, 2=completed, 3=failed
 #
 # ⚠ patra_init() belongs to the HOST: call it once, before spawning threads.
-# patra_queue_new only calls it when patra was never initialised (see there).
+# patra_queue_new only calls it when patra was never initialised (see there). A
+# thread that used a queue calls patra_thread_release() last, before it ends:
+# patra keeps some 37 KB for each thread otherwise. A pool of threads that stays
+# needs none of that.
 #
 # API:
 #   var q = patra_queue_new("jobs.patra");
@@ -84,13 +87,18 @@ fn _pq_load_next_id(pq) {
     return PATRA_OK;
 }
 
+# Open the queue in the file at `path`, and make it if there is none. Returns 0
+# when that fails, also when patra cannot be initialised: it needs memory and 13
+# thread-local slots.
 fn patra_queue_new(path) {
     # ⚠ Only when patra was never initialised. patra_init is not idempotent: it
     # replaces the process-wide statement/allocator mutexes (a thread parked on
     # the old one is never woken), installs a fresh zeroed TLS block on this
     # thread, and turns off a host-enabled page cache. Calling it on every open
     # hung concurrent patra users whenever another queue was opened.
-    if (_patra_mtx == 0) { patra_init(); }
+    if (patra_initialized() == 0) {
+        if (patra_init() != PATRA_OK) { return 0; }
+    }
     var db = patra_open(path);
     if (db == 0) { return 0; }
     var pq = fl_alloc(32);
@@ -155,7 +163,9 @@ fn patra_queue_enqueue(pq, priority, payload) {
         patra_bind_int(stmt, 0, id);
         patra_bind_int(stmt, 1, priority);
         patra_bind_text(stmt, 2, payload, strlen(payload));
-        patra_bind_int(stmt, 3, time_now_ns());
+        # Wall clock: the file outlives a reboot, which the monotonic clock that
+        # stood here until 2.14.0 does not. Nothing orders by it.
+        patra_bind_int(stmt, 3, time_epoch_ns());
         rc = patra_exec_prepared(db, stmt);
     }
     patra_finalize(stmt);

@@ -61,10 +61,9 @@ Before opening a PR, run `cyrius audit` and `cyrius deny src/main.cyr`; both mus
    depends on it. Add it to `[lib.signed]` / `[lib.admin]` / `[lib.backends]`
    too if those profiles should carry it. CI's manifest-completeness gate
    fails otherwise. `[lib.relay]` is the small bundle: only what the relay
-   uses. Every bundle has to run on Windows, so check the module there too
+   uses, and `[lib.crew]` is the crew alone. Every bundle has to run on Windows, so check the module there too
    (`sh tests/windows.sh`, which needs wine).
-6. Regenerate all five bundles and commit `dist/`:
-   `cyrius distlib && cyrius distlib signed && cyrius distlib admin && cyrius distlib backends && cyrius distlib relay`
+6. Regenerate all six bundles and commit `dist/`: `cyrius distlib --all`.
    CI's distribution-freshness gate fails on a non-empty `git diff dist/`.
 7. Update `README.md` with the new module's entry.
 

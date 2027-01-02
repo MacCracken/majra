@@ -12,7 +12,7 @@ consumer's code.
 HMAC-SHA256, HKDF all live there. sigil's own `docs/audit/` directory documents
 its crypto audit surface. Since **2.6.8** sigil is a *folded cyrius stdlib
 module*, provisioned into `lib/sigil.cyr` by `cyrius lib sync --full` and
-version-tied to the toolchain pin (3.14.9 under cyrius 6.7.24; 3.13.15 under
+version-tied to the toolchain pin (3.16.5 under cyrius 6.8.9; 3.14.9 under 6.7.24; 3.13.15 under
 6.7.18; 3.13.11 under 6.7.9) rather than to a `[deps.sigil]` git tag — so the supply-chain surface
 is the toolchain snapshot, covered by `cyrius.lock`'s 124 hashes and CI's
 `cyrius deps --verify`. See
@@ -105,6 +105,9 @@ is the toolchain snapshot, covered by `cyrius.lock`'s 124 hashes and CI's
 | pubsub | Slow or stalled subscriber | Publisher stall / fan-out DoS | **`PUBSUB_LAG_BLOCK` is the default** — a subscriber that stops draining parks `pubsub_publish` for its topic. Since **2.7.0** a subscription can opt into `PUBSUB_LAG_DROP_NEWEST` / `_DROP_OLDEST` / `_UNSUBSCRIBE`, and `pubsub_dropped_count` reports what was lost. `pubsub_unsubscribe` stops future publishes from parking; a publisher already parked is released only by draining the channel or `chan_close` |
 | patra_queue | SQL injection via payload | Injection (closed) | Prepared statement with a bound parameter since **2.6.9** — `patra_prepare("INSERT INTO jobs VALUES (?, ?, ?, 0, ?)")` + `patra_bind_text`. The payload never enters the SQL text; no consumer sanitization required |
 | patra_queue | Queue file readable by other users | Job payload disclosure | A new queue file and its WAL are created `0600` since **2.13.1** (patra 1.17.0; `0644` before, readable by every user on the host). An existing file keeps the mode it has, so `chmod 600` one made by an earlier release. A deployment that shares the file with another user widens the mode itself. ⚠ Windows has no modes: there the file takes the access list of its directory, so put it in one only the service can read |
+| every module | Memory runs out, or a peer makes it run out | A write to address 0, which ends the process | Since **2.14.0** a call that is refused memory says so and keeps nothing: a rate limiter **refuses** the key it cannot remember, verifying a signature answers 3 and never a pass, a Redis or PostgreSQL connection that loses its place is closed. ⚠ A `map` or `vec` on the bump heap that has to grow and cannot still ends the process, with a message: that is the standard library's |
+| postgres_backend | Password-derived keys on the stack | Key leakage | `secret var`s since **2.14.0**: the compiler clears them on every way out of the function, where `memset` stood at its end |
+| crew | A task that writes what another reads | Wrong results, no crash | The caller's to keep apart: nothing here can check it |
 | patra_queue | Unbounded disk growth | Disk exhaustion | Consumer responsibility — periodically sweep `completed`/`failed` rows |
 
 ## Memory Safety
@@ -120,9 +123,9 @@ Mitigations:
 
 ## Supply Chain
 
-- **Zero external dependencies, in every profile** — `dist/majra.cyr` and the four other bundles all draw solely on the Cyrius stdlib snapshot (provisioned into `lib/` by `cyrius lib sync --full` from the version pinned in `cyrius.cyml` and hashed into `cyrius.lock` by `cyrius deps`; `lib/` itself is gitignored, repopulated on every CI run + every developer build)
+- **Zero external dependencies, in every profile** — `dist/majra.cyr` and the five other bundles all draw solely on the Cyrius stdlib snapshot (provisioned into `lib/` by `cyrius lib sync --full` from the version pinned in `cyrius.cyml` and hashed into `cyrius.lock` by `cyrius deps`; `lib/` itself is gitignored, repopulated on every CI run + every developer build)
 - **No git dependencies at all** — `sigil` (the crypto boundary) and `sakshi` (structured logging, reached only transitively through patra, sandhi and sigil) are both *folded stdlib modules*: declared in `[deps].stdlib`, provisioned into `lib/sigil.cyr` / `lib/sakshi.cyr` by `cyrius lib sync --full`, and version-tied to the toolchain pin — sigil since 2.6.8, sakshi since 2.6.1 (its `[deps.sakshi]` block, added at 2.5.2 to counter a silent downgrade from sigil's own manifest, was retired once sigil dropped that dep). `cyrius.lock` is one SHA-256 per synced file plus the `cyrius<TAB><pin>` trailer — no commit-pin, because there is no git dep to pin — and CI's `cyrius deps --verify` enforces hash match. Both are in the same organization, bootstrapped from the same compiler; sigil is audited as part of the AGNOS crypto boundary. **Version-pinning note**: the toolchain pin is what pins the resolved bytes. Do not re-add a `[deps.<name>]` block for a folded module to "pin" it — `distlib` reclassifies it out of the stdlib leaves and silently drops it from the `.deps` sidecars (see [`dependency-watch.md`](dependency-watch.md))
 - **No package manager** — no supply chain attack vector via crate registries
 - **Compiler is self-hosting** — Cyrius bootstraps from a 29 KB seed binary
 - **Byte-identical verification** — compiler self-compilation produces identical output
-- **Distribution freshness gate** — CI runs all five `cyrius distlib` profiles and fails if any of the five `dist/*.cyr` bundles differs from the committed copy (the `.deps` sidecars are regenerated in the same step but are not diffed), preventing stale bundles from shipping out-of-sync with the committed `src/` (`cyrius deps` writes the lockfile and regenerates nothing)
+- **Distribution freshness gate** — CI runs all six `cyrius distlib` profiles and fails if any file under `dist/` differs from the committed copy, the `.deps` sidecars included (since 2.14.0), preventing stale bundles from shipping out-of-sync with the committed `src/` (`cyrius deps` writes the lockfile and regenerates nothing)

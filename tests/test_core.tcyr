@@ -1367,7 +1367,7 @@ fn test_namespace_strings_released() {
     memcpy(buf, "tenant-7", 9);
     var ns = namespace_new(buf);
     # namespace_new copies the prefix: the caller's buffer is free to change.
-    memcpy(buf, "XXXXXXXX", 9);
+    memcpy(buf, "zzzzzzzz", 9);
     assert(_ns_is(ns, "tenant-7") == 1, "namespace_new owns its copy of the prefix");
     fl_free(buf);
     var t = namespace_topic(ns, "events/created");
@@ -2085,20 +2085,38 @@ fn _t8_rc_worker(arg) {
 # carried a stale `now`, the refill went negative and the stored deficit locked
 # every caller out — 10 allowed in a second at 1000/s, and still refusing after
 # the contention stopped. Whole-second window, floor bound (cyrius-quirks #11).
+# Eight threads on one key for a second: what was granted and what is left must be
+# the burst and what came in since, to the thousandth of a token. Through 2.8.0 the
+# clock was read before the lock, and each thread that had waited took credit away.
+#
+# The burst is worth 10 s and is spent before the threads start, so the bucket is
+# never full and loses nothing when the machine leaves them without a processor.
+# (Until 2.14.0 this asked for half of a second's tokens with a burst of 10: a busy
+# machine missed it with a limiter that was right, and a wrong one passed 3 times in 4.)
 fn test_ratelimit_contention() {
-    _t8_rc_rl = ratelimit_new(1000000, 10);
+    _t8_rc_rl = ratelimit_new(1000000, 10000);
     _t8_rc_mtx = mutex_new();
     _t8_rc_allowed = 0;
+    var t0 = time_now_ns();
+    _t8_rc_allowed = ratelimit_check(_t8_rc_rl, "shared");
+    var t1 = time_now_ns();
+    var i = 1;
+    while (i < 10000) { _t8_rc_allowed = _t8_rc_allowed + ratelimit_check(_t8_rc_rl, "shared"); i = i + 1; }
     _t8_rc_deadline = time_now_ns() + 1000000000;
     var ts = vec_new();
-    var i = 0;
+    i = 0;
     while (i < 8) { vec_push(ts, thread_create(&_t8_rc_worker, 0)); i = i + 1; }
     i = 0;
     while (i < 8) { thread_join(vec_get(ts, i)); i = i + 1; }
-    assert(_t8_rc_allowed >= 500, "contention: allowed >= rate*secs/2");
-    assert(_t8_rc_allowed <= 1100, "contention: allowed <= rate*secs + burst (+ margin)");
+    var t2 = time_now_ns();
     var s = ratelimit_stats_for_key(_t8_rc_rl, "shared");
-    assert(s != 0, "contention: key stats present");
+    var t3 = time_now_ns();
+    assert(s != 0 && ratelimit_key_allowed(s) == _t8_rc_allowed, "contention: the key's stats count what was granted");
+    # In thousandths of a token, of which one comes in each 1,000 ns. The bucket is as
+    # old as its first check, somewhere between t0 and t1.
+    var credit = ratelimit_key_allowed(s) * 1000 + ratelimit_key_tokens(s);
+    assert(credit >= 10000000 + (t2 - t1) / 1000 - 2, "contention: no credit is lost");
+    assert(credit <= 10000000 + (t3 - t0) / 1000 + 2, "contention: and none is made up");
     assert(ratelimit_key_tokens(s) >= 0, "contention: no stored token deficit");
     ratelimit_stats_free(s);
     _majra_sleep_ns(20000000);
@@ -3206,25 +3224,43 @@ fn test_relay_without_memory() {
     assert_eq(relay_subscriber_count(r), 16, "no memory: and the 16 are still there");
     assert(relay_subscribe(r) != 0, "no memory: the next one is served again");
 
-    # A new sender takes two blocks, and at the 12th the table has to grow.
+    # An accepted message takes one block, a new sender two more, and at the 12th
+    # sender the table has to grow.
     var m = relay_msg_new(1, "n2", 0, "t", 0);
     var got = 0;
-    fl_fail_after(0);
-    got = got + relay_receive_ex(r, m);
-    fl_fail_after(1);
-    got = got + relay_receive_ex(r, m);
-    fl_fail_after(0 - 1);
+    var blocks = 0;
+    while (blocks < 3) {
+        fl_fail_after(blocks);
+        got = got + relay_receive_ex(r, m);
+        fl_fail_after(0 - 1);
+        blocks = blocks + 1;
+    }
     assert_eq(got, 0, "no memory: a sender it can't remember is not delivered");
     assert_eq(relay_dedup_table_size(r), 0, "no memory: nor recorded");
     assert_eq(relay_msg_refcount(m), 1, "no memory: nor handed to a subscriber");
     assert(relay_receive(r, m) != 0, "no memory: the same message is accepted later");
     relay_msg_release(m);
+    # Through 2.13.5 a known sender's next message was recorded and fanned out, and
+    # the caller told that it was skipped.
+    m = relay_msg_new(2, "n2", 0, "t", 0);
+    fl_fail_after(0);
+    got = relay_receive_ex(r, m);
+    fl_fail_after(0 - 1);
+    assert_eq(got, 0, "no memory: nor is the next one of a sender it knows");
+    assert_eq(relay_last_seq(r, "n2"), 1, "no memory: whose last number stays");
+    assert(relay_receive(r, m) != 0, "no memory: and it is accepted later too");
+    relay_msg_release(m);
+    fl_fail_after(0);
+    var sent = relay_send(r, "x", "t", 0);
+    fl_fail_after(0 - 1);
+    assert_eq(sent, 0, "no memory: relay_send answers 0");
+    assert_eq(relay_send(r, "x", "t", 0), 1, "no memory: and has taken no number");
     var grew = 0;
     i = 0;
     while (i < 40) {
         m = relay_msg_new(1, _t8_intkey(710000 + i), 0, "t", 0);
         var cap = map_cap(load64(r + 16));
-        fl_fail_after(2);
+        fl_fail_after(3);
         var inc = relay_receive_ex(r, m);
         fl_fail_after(0 - 1);
         if (inc == 0 && relay_last_seq(r, load64(m + 8)) == 0 - 1) {
@@ -3241,6 +3277,310 @@ fn test_relay_without_memory() {
     relay_free(r);
     if (was == 0) { fl_poison_disable(); }
     println("  relay_without_memory: ok");
+}
+
+# --- 2.14.0: no memory is an answer, everywhere -------------------------------
+
+# Through 2.13.5 most of these wrote through address 0 when a block was refused.
+# The stdlib's own refusals (a map or a vec on the bump heap that has to grow) end
+# the process with a message, and are not meant here.
+var _t15_q = 0;
+var _t15_hub = 0;
+var _t15_hc = 0;
+var _t15_rl = 0;
+var _t15_sw = 0;
+var _t15_hb = 0;
+var _t15_chb = 0;
+var _t15_bar = 0;
+var _t15_cbar = 0;
+var _t15_who = 0;
+var _t15_fleet = 0;
+var _t15_pool = 0;
+var _t15_relay = 0;
+var _t15_ws = 0;
+
+fn _t15_envelope() { return envelope_new("n", TARGET_TOPIC, "t", 1); }
+fn _t15_item() { return queue_item_new(PRIORITY_NORMAL, 1); }
+fn _t15_mq() { return mq_new("q", 1); }
+fn _t15_enqueue() { return mq_enqueue(_t15_q, PRIORITY_NORMAL, 1); }
+fn _t15_pubsub() { return pubsub_new(); }
+fn _t15_subscribe() { return pubsub_subscribe(_t15_hub, "a topic"); }
+fn _t15_subscribe_again() { return pubsub_subscribe(_t15_hub, "a topic"); }
+fn _t15_hashed() { return hashed_channel_new(); }
+fn _t15_hashed_sub() { return hashed_channel_subscribe(_t15_hc, "a topic"); }
+fn _t15_ratelimit() { return ratelimit_new(1000, 5); }
+fn _t15_check() { return ratelimit_check(_t15_rl, "a key"); }
+fn _t15_rl_stats() { return ratelimit_stats(_t15_rl); }
+fn _t15_window() { return sliding_window_new(5, 1000000000); }
+fn _t15_window_check() { return sliding_window_check(_t15_sw, "a key"); }
+fn _t15_hb_tracker() { return hb_tracker_new(0); }
+fn _t15_hb_register() { return hb_register(_t15_hb, "a node", 0) + 1; }
+fn _t15_hb_list() { return hb_online(_t15_hb); }
+fn _t15_chb_tracker() { return chb_tracker_new(0); }
+fn _t15_chb_register() { return chb_register(_t15_chb, "a node", 0) + 1; }
+fn _t15_chb_telemetry() { return chb_register_with_telemetry(_t15_chb, "another", 0, 0) + 1; }
+fn _t15_chb_list() { return chb_online(_t15_chb); }
+fn _t15_chb_stats() { return chb_fleet_stats(_t15_chb); }
+fn _t15_barrier_set() { return barrier_set_new(); }
+fn _t15_barrier() { return barrier_create(_t15_bar, "b", _t15_who) + 1; }
+fn _t15_arrive() { return barrier_arrive(_t15_bar, "b", "p3"); }
+fn _t15_cbarrier_set() { return cbarrier_set_new(); }
+fn _t15_cbarrier() { return cbarrier_create(_t15_cbar, "b", _t15_who) + 1; }
+fn _t15_cbarrier_arrive() { return cbarrier_arrive(_t15_cbar, "b", "p3"); }
+fn _t15_fleet_new() { return fleet_new(0); }
+fn _t15_node() { return fleet_register_node(_t15_fleet, "a node") + 1; }
+fn _t15_submit() { return fleet_submit(_t15_fleet, PRIORITY_NORMAL, 1); }
+fn _t15_fleet_stats() { return fleet_stats(_t15_fleet); }
+fn _t15_breaker() { return circuit_breaker_new(1, 1); }
+fn _t15_pool_new() { return conn_pool_new(); }
+fn _t15_pool_breaker() { return conn_pool_with_circuit_breaker(_t15_pool, "a host", 1, 1) + 1; }
+fn _t15_context() { return workflow_context_new(0); }
+fn _t15_storage() { return workflow_storage_new(); }
+fn _t15_defs() { return storage_list_defs(_t15_ws); }
+fn _t15_relay_stats() { return relay_stats(_t15_relay); }
+fn _t15_metrics() { return noop_metrics(); }
+
+# Ask `make` for one block more at a time until it answers something: every answer
+# before that is 0 and keeps nothing.
+fn _t15_refuse(make, what) {
+    var got = 0;
+    var refused = 0;
+    var kept = 0;
+    while (got == 0 && refused < 100) {
+        var live0 = fl_live_count();
+        fl_fail_after(refused);
+        got = fncall0(make);
+        fl_fail_after(0 - 1);
+        if (got == 0) {
+            refused = refused + 1;
+            if (fl_live_count() != live0) { kept = kept + 1; }
+        }
+    }
+    assert(got != 0 && refused > 0 && kept == 0, what);
+    return refused;
+}
+
+fn test_no_memory_is_an_answer() {
+    var was = fl_poison_active();
+    fl_poison_enable();
+    _t15_who = vec_new();
+    vec_push(_t15_who, "p1");
+    vec_push(_t15_who, "p2");
+
+    _t15_refuse(&_t15_envelope, "no memory: envelope_new");
+    _t15_refuse(&_t15_item, "no memory: queue_item_new");
+    _t15_refuse(&_t15_mq, "no memory: mq_new");
+    _t15_q = mq_new("q", 0);
+    _t15_refuse(&_t15_enqueue, "no memory: mq_enqueue");
+    assert_eq(mq_queued_count(_t15_q), 1, "no memory: and only the job that was taken is queued");
+    assert_eq(mq_job_count(_t15_q), 1, "no memory: and tracked");
+
+    _t15_refuse(&_t15_pubsub, "no memory: pubsub_new");
+    _t15_hub = pubsub_new();
+    _t15_refuse(&_t15_subscribe, "no memory: pubsub_subscribe");
+    _t15_refuse(&_t15_subscribe_again, "no memory: a second pubsub_subscribe");
+    assert_eq(pubsub_publish(_t15_hub, "a topic", 1), 2, "no memory: a publish reaches the two that got a channel");
+    _t15_refuse(&_t15_hashed, "no memory: hashed_channel_new");
+    _t15_hc = hashed_channel_new();
+    fl_fail_after(0);
+    var rc = hashed_channel_send(_t15_hc, "a topic", 1);
+    fl_fail_after(0 - 1);
+    assert_eq(rc, 0 - 1, "no memory: hashed_channel_send answers -1");
+    _t15_refuse(&_t15_hashed_sub, "no memory: hashed_channel_subscribe");
+
+    _t15_refuse(&_t15_ratelimit, "no memory: ratelimit_new");
+    _t15_rl = ratelimit_new(1000, 5);
+    var refused = _t15_refuse(&_t15_check, "no memory: ratelimit_check refuses a new key");
+    assert_eq(ratelimit_key_count(_t15_rl), 1, "no memory: the key is remembered once");
+    var st = ratelimit_stats(_t15_rl);
+    assert_eq(load64(st + 8), refused, "no memory: and the refusals are counted as rejected");
+    ratelimit_stats_free(st);
+    _t15_refuse(&_t15_rl_stats, "no memory: ratelimit_stats");
+    _t15_refuse(&_t15_window, "no memory: sliding_window_new");
+    _t15_sw = sliding_window_new(5, 1000000000);
+    refused = _t15_refuse(&_t15_window_check, "no memory: sliding_window_check refuses a new key");
+    assert_eq(sliding_window_total_rejected(_t15_sw), refused, "no memory: and counts it as rejected");
+
+    _t15_refuse(&_t15_hb_tracker, "no memory: hb_tracker_new");
+    _t15_hb = hb_tracker_new(heartbeat_config_new(1, 3600000000000, 0));
+    _t15_refuse(&_t15_hb_register, "no memory: hb_register");
+    _t15_refuse(&_t15_hb_list, "no memory: hb_online");
+    _t15_refuse(&_t15_chb_tracker, "no memory: chb_tracker_new");
+    _t15_chb = chb_tracker_new(heartbeat_config_new(1, 3600000000000, 0));
+    _t15_refuse(&_t15_chb_register, "no memory: chb_register");
+    _t15_refuse(&_t15_chb_telemetry, "no memory: chb_register_with_telemetry");
+    assert_eq(chb_len(_t15_chb), 2, "no memory: each node is there once");
+    _t15_refuse(&_t15_chb_list, "no memory: chb_online");
+    _t15_refuse(&_t15_chb_stats, "no memory: chb_fleet_stats");
+
+    _t15_refuse(&_t15_barrier_set, "no memory: barrier_set_new");
+    _t15_bar = barrier_set_new();
+    _t15_refuse(&_t15_barrier, "no memory: barrier_create");
+    _t15_refuse(&_t15_arrive, "no memory: barrier_arrive");
+    _t15_refuse(&_t15_cbarrier_set, "no memory: cbarrier_set_new");
+    _t15_cbar = cbarrier_set_new();
+    _t15_refuse(&_t15_cbarrier, "no memory: cbarrier_create");
+    _t15_refuse(&_t15_cbarrier_arrive, "no memory: cbarrier_arrive");
+
+    _t15_refuse(&_t15_fleet_new, "no memory: fleet_new");
+    _t15_fleet = fleet_new(fleet_config_new(1, 1, 0));
+    _t15_refuse(&_t15_node, "no memory: fleet_register_node");
+    assert_eq(fleet_node_count(_t15_fleet), 1, "no memory: the node is there once");
+    _t15_refuse(&_t15_submit, "no memory: fleet_submit");
+    _t15_refuse(&_t15_fleet_stats, "no memory: fleet_stats");
+
+    _t15_refuse(&_t15_breaker, "no memory: circuit_breaker_new");
+    _t15_refuse(&_t15_pool_new, "no memory: conn_pool_new");
+    _t15_pool = conn_pool_new();
+    _t15_refuse(&_t15_pool_breaker, "no memory: conn_pool_with_circuit_breaker");
+    _t15_refuse(&_t15_context, "no memory: workflow_context_new");
+    _t15_refuse(&_t15_storage, "no memory: workflow_storage_new");
+    _t15_ws = workflow_storage_new();
+    storage_save_def(_t15_ws, workflow_def_new("d", "d"));
+    _t15_refuse(&_t15_defs, "no memory: storage_list_defs");
+    _t15_relay = relay_new("me");
+    _t15_refuse(&_t15_relay_stats, "no memory: relay_stats");
+    _t15_refuse(&_t15_metrics, "no memory: noop_metrics");
+    if (was == 0) { fl_poison_disable(); }
+    println("  no_memory_is_an_answer: ok");
+}
+
+# A transition that cannot be reported does not happen: the next sweep has it.
+fn test_heartbeat_keeps_an_unreported_transition() {
+    var ht = hb_tracker_new(heartbeat_config_new(1, 3600000000000, 0));
+    # 20 nodes: the list has room for 16, so it has to grow for the others.
+    var i = 0;
+    while (i < 20) { hb_register(ht, _t8_intkey(720000 + i), 0); i = i + 1; }
+    _majra_sleep_ns(1000000);
+    var n = 0;
+    var told = 0;
+    var none = 0;
+    while (told < 20 && n < 60) {
+        fl_fail_after(n);
+        var tr = hb_update_statuses(ht);
+        fl_fail_after(0 - 1);
+        if (tr == 0) { none = none + 1; }
+        else { told = told + vec_len(tr); }
+        # What was reported is as it was, so that each sweep has all 20 to report.
+        if (told < 20) {
+            i = 0;
+            while (tr != 0 && i < vec_len(tr)) {
+                hb_heartbeat(ht, load64(vec_get(tr, i)));
+                i = i + 1;
+            }
+            if (vec_len(hb_online(ht)) != 20) { none = 0 - 100; }
+            told = 0;
+            _majra_sleep_ns(100000);
+        }
+        hb_transitions_free(tr);
+        n = n + 1;
+    }
+    assert(none > 0, "sweep without memory: no list, and nothing swept");
+    assert_eq(told, 20, "sweep without memory: who is not reported keeps its status, and is when there is enough");
+    assert_eq(vec_len(hb_list_by_status(ht, STATUS_SUSPECT)), 20, "sweep without memory: and then has the new one");
+    println("  heartbeat_keeps_an_unreported_transition: ok");
+}
+
+var _t15_ran = 0;
+var _t15_ok = 0;
+var _t15_odd = 0;
+
+# "fail" answers nothing at all, which majra wraps in a result of its own.
+fn _t15_exec(step, ctx) {
+    atomic_fetch_add(&_t15_ran, 1);
+    if (streq(load64(step), "fail") == 1) { return 0; }
+    return _t15_ok;
+}
+
+# Six steps in three tiers; one is skipped by its policy, one for its dependency.
+fn _t15_def(width) {
+    var def = workflow_def_new("wf", "wf");
+    var names = "a\0b\0c\0fail\0d\0e\0";
+    var ids = vec_new();
+    var at = names;
+    while (vec_len(ids) < 6) {
+        var s = workflow_step_new(at, at);
+        vec_push(ids, s);
+        workflow_def_add_step(def, s);
+        at = at + strlen(at) + 1;
+    }
+    step_set_error_policy(vec_get(ids, 3), POLICY_SKIP);
+    step_add_dep(vec_get(ids, 4), "fail");
+    step_add_dep(vec_get(ids, 4), "a");
+    step_add_dep(vec_get(ids, 5), "b");
+    step_add_dep(vec_get(ids, 5), "d");
+    step_set_trigger_mode(vec_get(ids, 5), TRIGGER_ANY);
+    workflow_def_set_parallel(def, width);
+    return def;
+}
+
+# At each block a run asks for: RUN_FAILED and nothing kept, or a whole run.
+fn test_dag_without_memory() {
+    var was = fl_poison_active();
+    fl_poison_enable();
+    _t15_ok = step_result_new(STEP_COMPLETED, 0, 0);
+    var width = 1;
+    while (width <= 2) {
+        var def = _t15_def(width);
+        _t15_ran = 0;
+        assert_eq(workflow_execute(def, &_t15_exec, 0), RUN_COMPLETED, "dag without memory: with it the run completes");
+        var whole = _t15_ran;
+        assert_eq(whole, 5, "dag without memory: and runs all steps but the one that waits for a skipped one");
+        # Threads that ended may still hold their blocks, so let those go first.
+        _majra_sleep_ns(20000000);
+        var live0 = fl_live_count();
+        var n = 0;
+        var failed = 0;
+        var wrong = 0;
+        var rc = RUN_FAILED;
+        while (rc != RUN_COMPLETED && n < 200) {
+            _t15_ran = 0;
+            fl_fail_after(n);
+            rc = workflow_execute(def, &_t15_exec, 0);
+            fl_fail_after(0 - 1);
+            if (rc == RUN_FAILED) { failed = failed + 1; }
+            elif (_t15_ran != whole) { wrong = wrong + 1; }
+            n = n + 1;
+        }
+        assert(failed > 10 && rc == RUN_COMPLETED, "dag without memory: RUN_FAILED until there is enough");
+        assert_eq(wrong, 0, "dag without memory: no run says it completed that left a step out");
+        if (width == 1) { assert_eq(fl_live_count() - live0, 0, "dag without memory: and no run keeps a block"); }
+        width = width + 1;
+    }
+    # A refusal that is over by the next step must end the run as well.
+    var job[64];
+    memset(&job, 0, 64);
+    store64(&job, workflow_step_new("s", "s"));
+    assert_eq(_dag_job_aborts(&job), 1, "dag without memory: a step whose result was refused ends the run");
+    var ctx = workflow_context_new(0);
+    var k = 0;
+    var unnoted = 0;
+    while (k < 40) {
+        fl_fail_after(0);
+        if (context_set_step_result(ctx, _t8_intkey(730000 + k), _t15_ok) != 0) { unnoted = unnoted + 1; }
+        fl_fail_after(0 - 1);
+        context_set_step_result(ctx, _t8_intkey(730000 + k), _t15_ok);
+        k = k + 1;
+    }
+    assert(unnoted > 0, "dag without memory: and one that could not be noted is told");
+    workflow_context_free(ctx);
+    if (was == 0) { fl_poison_disable(); }
+    println("  dag_without_memory: ok");
+}
+
+# What a hook returns is what its helper returns (on cyrius 6.8.7 and newer a
+# function without a `return` gives 0).
+fn _t15_hook2(a, b) { return a + b; }
+fn _t15_hook4(a, b, c, d) { return a + b + c + d; }
+
+fn test_metrics_hand_the_answer_on() {
+    var vt = noop_metrics();
+    store64(vt, &_t15_hook2);
+    store64(vt + 168, &_t15_hook4);
+    assert_eq(metrics_queue_enqueued(vt, 40, 2), 42, "metrics: a two-argument hook's answer");
+    assert_eq(metrics_workflow_step_finished(vt, 1, 2, 3, 4), 10, "metrics: a four-argument hook's");
+    assert_eq(metrics_relay_sent(vt, 1, 2), 0, "metrics: and the no-op's 0");
+    println("  metrics_hand_the_answer_on: ok");
 }
 
 # --- F022 / F025 / F026 / F030 / F031 / F090 / F107 / F108: pubsub ----------
@@ -3860,6 +4200,9 @@ fn _t8_mw_worker(name) {
 # runs it on x86_64 only; the release path is unchanged by arch.
 fn test_cbarrier_release_wakes_over_1000() {
     var N = 1010;
+    #ifdef CYRIUS_TARGET_AGNOS
+    N = 30;                     # the machine has 48 places for all its threads
+    #endif
     _t8_mw_cbs = cbarrier_set_new();
     _t8_mw_mtx = mutex_new();
     _t8_mw_done = 0;
@@ -3879,7 +4222,7 @@ fn test_cbarrier_release_wakes_over_1000() {
         if (thread_create_detached(&_t8_mw_worker, vec_get(p, i)) == 1) { spawned = spawned + 1; }
         i = i + 1;
     }
-    assert(spawned > 1000, "release precondition: more than 1000 waiters spawned");
+    assert(spawned > N - 10, "release precondition: more than 1000 waiters spawned (20 on agnos)");
     # Wait for every waiter to ARRIVE before releasing, rather than a fixed
     # 500 ms: on a loaded box (load ~25 on 16 cores, 2.9.3) some had not run
     # by then, the barrier could not release, and the 2 s wait below saw 0 —
@@ -4569,6 +4912,20 @@ fn test_majra_wait_compares_the_low_half() {
     println("  majra_wait_compares_the_low_half: ok");
 }
 
+# Run a test that rests on a freed block's address coming back at the next
+# fl_alloc. In a build with CYRIUS_POISON=1 freed blocks wait first, which is how a
+# use after free is caught, so the waiting is switched off for these tests alone.
+fn _where_blocks_come_back(test) {
+    #ifdef CYRIUS_POISON
+    var usual = poison_queue_set(0);
+    #endif
+    fncall0(test);
+    #ifdef CYRIUS_POISON
+    poison_queue_set(usual);
+    #endif
+    return 0;
+}
+
 fn main() {
     alloc_init();
     fl_init();
@@ -4588,7 +4945,7 @@ fn main() {
     test_pq_interleaved_model();
     test_mq_multi_queue_concurrent_enqueue();
     test_mq_take_queued_keeps_cancelled_handle();
-    test_mq_job_key_returns_to_freelist();
+    _where_blocks_come_back(&test_mq_job_key_returns_to_freelist);
     test_mq_metrics_dispatch();
     test_metrics_wide_hooks_get_arguments();
     test_metrics_wide_hooks_threads();
@@ -4623,23 +4980,26 @@ fn main() {
     test_relay_receive_is_reentrant();
     test_relay_dedup_key_is_owned();
     test_relay_bounded_dedup_no_uaf();
-    test_relay_send_frees_undelivered();
-    test_relay_msg_ownership_and_unsubscribe();
+    _where_blocks_come_back(&test_relay_send_frees_undelivered);
+    _where_blocks_come_back(&test_relay_msg_ownership_and_unsubscribe);
     test_relay_refcount_is_atomic();
     test_relay_null_sender_and_node_id();
     test_relay_prunes_closed_subscribers();
-    test_relay_evict_stale_dedup();
+    _where_blocks_come_back(&test_relay_evict_stale_dedup);
     test_relay_dedup_churn_reclaims_tombstones();
     test_relay_threaded_stress();
     test_relay_free_gives_everything_back();
     test_relay_without_memory();
+    test_no_memory_is_an_answer();
+    test_heartbeat_keeps_an_unreported_transition();
+    test_metrics_hand_the_answer_on();
 
     # Barrier
     test_barrier_duplicate_arrival();
     test_cbarrier_force();
     test_cbarrier_arrive_and_wait();
-    test_barrier_owns_names();
-    test_release_functions();
+    _where_blocks_come_back(&test_barrier_owns_names);
+    _where_blocks_come_back(&test_release_functions);
     test_barrier_content_equality();
     test_cbarrier_displaced_waiter_wakes();
 
@@ -4656,17 +5016,17 @@ fn main() {
     test_ratelimit_separate_keys();
     test_sliding_window_separate_keys();
     test_ratelimit_key_is_content_not_pointer();
-    test_ratelimit_key_is_owned();
-    test_ratelimit_evict_reclaims();
+    _where_blocks_come_back(&test_ratelimit_key_is_owned);
+    _where_blocks_come_back(&test_ratelimit_evict_reclaims);
     test_ratelimit_evict_spares_live_keys();
     test_sliding_window_key_is_content_not_pointer();
-    test_sliding_window_key_is_owned();
+    _where_blocks_come_back(&test_sliding_window_key_is_owned);
     test_ratelimit_contention();
     test_ratelimit_evict_requires_full_bucket();
     test_sliding_window_huge_window_holds();
     test_sliding_window_evict_spares_active();
     test_ratelimit_churn_reclaims_tombstones();
-    test_freelist_containers_free_once();
+    _where_blocks_come_back(&test_freelist_containers_free_once);
     test_ratelimit_evict_to_holds_cap();
     test_ratelimit_evict_to_keeps_hot_key();
     test_ratelimit_evict_lru_ties();
@@ -4676,7 +5036,7 @@ fn main() {
 
     # Fleet
     test_namespace_prefix_validation();
-    test_namespace_strings_released();
+    _where_blocks_come_back(&test_namespace_strings_released);
     test_sliding_window_evict();
     test_sliding_window_rejects_zero_window();
     test_ratelimit_subinterval_polling_accrues();
@@ -4718,7 +5078,8 @@ fn main() {
     test_dag_retry_max_extremes();
     test_dag_dependency_semantics();
     test_dag_parallel_does_not_leak_per_step();
-    test_dag_run_frees_what_it_builds();
+    _where_blocks_come_back(&test_dag_run_frees_what_it_builds);
+    test_dag_without_memory();
 
     # Transport
     test_circuit_breaker_lifecycle();

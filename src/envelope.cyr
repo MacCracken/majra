@@ -169,10 +169,12 @@ fn uuid_generate() {
 # to_kind: TargetKind enum value
 # to_name: Str pointer for target name (0 for broadcast)
 # payload: pointer to payload data (must be a Str or 0 if it will be signed)
+#
+# Returns 0 when no memory is left.
 fn envelope_new(from_str, to_kind, to_name, payload) {
     var e = fl_alloc(56);
-    var hi = uuid_generate();
-    var lo = rethi();
+    if (e == 0) { return 0; }
+    var hi, lo = uuid_generate();
     store64(e, hi);
     store64(e + 8, lo);
     store64(e + 16, from_str);

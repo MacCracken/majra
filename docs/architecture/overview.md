@@ -6,7 +6,7 @@ is a `.cyr` file included via `include` directives in dependency order.
 ## Module Map
 
 ```
-majra (v2.13.5, ~10,984 lines across 22 modules; state.md's `src/` total of 11,858 lines / 23 files also counts the 874-line src/main.cyr self-test entry)
+majra (v2.14.0, ~11,263 lines across 23 modules; state.md's `src/` total of 12,145 lines / 24 files also counts the 882-line src/main.cyr self-test entry)
 │
 │ ── Core (always included) ────────────────────
 ├── error           Error codes (enum) + result helpers
@@ -25,6 +25,8 @@ majra (v2.13.5, ~10,984 lines across 22 modules; state.md's `src/` total of 11,8
 ├── heartbeat       FSM health tracker + GPU telemetry + fleet stats
 ├── ratelimit       Token bucket + sliding window (fixed-point math)
 │                   TTL sweeps + an LRU key cap (evict_to, 2.12.0)
+├── crew            Threads that share one short job after another (2.14.0);
+│                   stands alone: [lib.crew] only, uses no other module
 │
 │ ── Networking (ipc_encrypted, ws: [lib.backends] only) ─
 ├── ipc             Unix domain socket framing (4-byte BE length prefix)
@@ -55,7 +57,7 @@ majra (v2.13.5, ~10,984 lines across 22 modules; state.md's `src/` total of 11,8
 
 ## Distribution profiles
 
-Five bundles are produced by `cyrius distlib`. Consumers pick the smallest profile that covers their needs, and only one: the bundles share modules.
+Six bundles are produced by `cyrius distlib --all`. Consumers pick the smallest profile that covers their needs, and only one of the first five: they share modules. The crew shares nothing with them and can stand beside any.
 
 | Bundle                    | Profile           | Modules            | Needs sigil? | Consumer use-case |
 |---------------------------|-------------------|--------------------|--------------|-------------------|
@@ -64,8 +66,9 @@ Five bundles are produced by `cyrius distlib`. Consumers pick the smallest profi
 | `dist/majra-admin.cyr`    | `[lib.admin]`     | 15 core + `admin`  | no  | Operator-facing HTTP observability endpoint |
 | `dist/majra-backends.cyr` | `[lib.backends]`  | 15 core + signed + admin + 4 network modules (ipc_encrypted, ws, redis_backend, postgres_backend) + patra_queue (durable, file-backed) | **yes** | Full cross-process distribution with durability |
 | `dist/majra-relay.cyr`    | `[lib.relay]`     | 6 of the core's: error, counter, envelope, namespace, metrics, relay | no  | The relay alone |
+| `dist/majra-crew.cyr`     | `[lib.crew]`      | crew | no  | Several threads for the many short jobs of a frame |
 
-**Targets.** Every bundle builds for Linux x86_64 and aarch64 (both run in CI) and links for agnos. Every bundle also builds and runs on Windows 8 or later (2.13.3; the relay bundle since 2.13.2): CI runs the suites under wine, and a release runs them on a real machine. What differs by target is in three places. `src/counter.cyr` parks a thread on a futex, on Windows's `WaitOnAddress`, or on agnos by yielding. `src/ipc.cyr` has Unix sockets on Linux and macOS only, and answers `MAJRA_ERR_IPC` elsewhere; its framing uses Winsock's calls on Windows. The Redis, PostgreSQL and WebSocket modules make every socket call through `lib/net.cyr`.
+**Targets.** Every bundle builds for Linux on x86_64, aarch64 and riscv64 (all run in CI, the last two under qemu; riscv64 since 2.14.0) and for agnos, where the core, the relay and the crew have run by hand (2.14.0). Every bundle also builds and runs on Windows 8 or later (2.13.3; the relay bundle since 2.13.2): CI runs the suites under wine, and a release runs them on a real machine. What differs by target is in three places. `src/counter.cyr` parks a thread on a futex, or on Windows's `WaitOnAddress`; on an agnos kernel older than 1.58.0, which has neither, it yields. `src/ipc.cyr` has Unix sockets on Linux and macOS only, and answers `MAJRA_ERR_IPC` elsewhere; its framing uses Winsock's calls on Windows. The Redis, PostgreSQL and WebSocket modules make every socket call through `lib/net.cyr`.
 
 "Needs sigil?" means majra's own code calls into it. Since cyrius 6.6.18 each `.deps` sidecar is computed from what its bundle actually includes rather than mirroring `[deps].stdlib`, so only the signed sidecar names `sigil`; the admin and backends sidecars name `sandhi`, which reaches it (sandhi → tls), and the core sidecar does not name it at all. The per-profile leaf lists are in the README's *Using majra as a dependency*.
 
@@ -111,6 +114,7 @@ Five bundles are produced by `cyrius distlib`. Consumers pick the smallest profi
 | DirectChannel | MPSC channel | Raw point-to-point |
 | HashedChannel | hashmap of channels | Topic-routed |
 | PubSub | 2 hashmaps (exact + pattern) | Full pub/sub with wildcards |
+| Crew | atomics, one 64-byte line for each writer, a channel to wake each thread | Hundreds of jobs of a few microseconds; the same bits for any number of threads |
 | ConnectionPool | hashmap + mutex | Per-endpoint reuse + circuit breaker |
 | FleetQueue | hashmap + mutex | Distributed work-stealing |
 

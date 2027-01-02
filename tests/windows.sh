@@ -22,7 +22,7 @@ mkdir -p "$OUT/tests/fixtures"
 cp tests/fixtures/pg_tls_* "$OUT/tests/fixtures/"
 fail=0
 
-SUITES="src/main.cyr tests/test_core.tcyr tests/test_backends.tcyr tests/test_patra_queue.tcyr tests/test_relay_bundle.tcyr"
+SUITES="src/main.cyr tests/test_core.tcyr tests/test_backends.tcyr tests/test_patra_queue.tcyr tests/test_relay_bundle.tcyr tests/test_crew.tcyr"
 OTHERS="fuzz/fuzz_heartbeat.fcyr fuzz/fuzz_pubsub.fcyr fuzz/fuzz_queue.fcyr examples/managed_queue.cyr examples/pubsub_tiers.cyr"
 
 echo "--- bundles ---"

@@ -5,8 +5,8 @@
 test counts, bundle sizes — lives in [`state.md`](state.md). When an item here
 ships, **delete it**; do not convert it into a changelog entry.
 
-Every item below was re-checked against the 2.13.1 tree on 2026-12-24: still
-open in the code. None waits on cyrius 6.7.24 or on the sigil it folds (3.14.9).
+Every item below was re-checked against the 2.14.0 tree on 2027-01-02: still
+open in the code. None waits on cyrius 6.8.9 or on the sigil it folds (3.16.5).
 
 ## The road to 3.0.0
 
@@ -17,15 +17,18 @@ longer waits for one to fire.
 
 | Release | Ships | Kind |
 |---|---|---|
-| last 2.13.x | P(-1) hardening pass | PATCH |
-| **2.14.0** | WebSocket pub/sub bridge | MINOR |
+| 2.14.x | The backends suite on agnos | PATCH |
 | last 2.14.x | P(-1) hardening pass | PATCH |
-| **2.15.0** | QUIC transport | MINOR |
+| **2.15.0** | WebSocket pub/sub bridge | MINOR |
 | last 2.15.x | P(-1) hardening pass | PATCH |
-| **2.16.0** | Shared-memory IPC transport, if its benchmark gate passes | MINOR |
-| last 2.16.x | P(-1) hardening pass at the v3.0 cut | PATCH |
+| **2.16.0** | QUIC transport | MINOR |
+| last 2.16.x | P(-1) hardening pass | PATCH |
+| **2.17.0** | Shared-memory IPC transport, if its benchmark gate passes | MINOR |
+| last 2.17.x | P(-1) hardening pass at the v3.0 cut | PATCH |
 | **3.0.0** | The removals: bare `ERR_*`, `_metrics_arg3` / `_metrics_arg4` | MAJOR |
 
+- **The three capabilities moved back by one MINOR** when the crew of threads
+  took 2.14.0. Their order and their scope are as they were.
 - **One capability per MINOR.** [`semver.md`](semver.md) reserves PATCH for
   fixes, performance and documentation with no API change. Each item that adds
   public API therefore takes a MINOR of its own. A release function for
@@ -42,7 +45,25 @@ longer waits for one to fire.
 
 ---
 
-## 2.14.0 — WebSocket pub/sub bridge
+## 2.14.x — The backends suite on agnos
+
+At 2.14.0 the core, expanded, relay and crew suites ran on an agnos kernel for the
+first time (by hand, 1.59.2 in QEMU, [`testing.md`](../guides/testing.md) § agnos)
+and are clean. `tests/test_backends.tcyr` only builds there: its socket pairs come
+from `sys_socketpair`, which agnos does not have, and it stops at the first. So
+nobody has seen the encrypted IPC, the Redis, PostgreSQL and WebSocket clients or
+the admin endpoint run on agnos.
+
+**Scope**: the suite's helpers take a loopback TCP connection there, as they do on
+Windows (`_tb_socketpair`, `_tb_close_hard`, `_tb_read_now`), and what then fails in
+`src/` is repaired. First to look at: `_ipc_write_full` and `_ipc_read_full` call
+`write` and `read` on a descriptor that is a socket on agnos.
+**With it**: the patra-queue suite, which is right there about every file but misses
+three time limits, for a synced write takes 33 ms. That one is agnos's, and filed.
+
+---
+
+## 2.15.0 — WebSocket pub/sub bridge
 
 `src/ws.cyr` ships the RFC 6455 handshake and framing; there is no serve loop.
 `ws_bridge_new` stores a hub and a connection cap that nothing reads, and a
@@ -54,12 +75,12 @@ and forwards matching messages as text frames, honouring `max_connections`,
 with an idle timeout on the handshake read (today's byte-at-a-time read has
 none) and UTF-8 validation on inbound text frames. The validator exists since
 cyrius 6.7.23: `unicode_utf8_valid(src, len)` in `lib/unicode/utf8.cyr`.
-**Pinned**: 2.14.0. It had waited for a consumer that wants browser fan-out from
+**Pinned**: 2.15.0. It had waited for a consumer that wants browser fan-out from
 majra rather than its own loop.
 
 ---
 
-## 2.15.0 — QUIC transport
+## 2.16.0 — QUIC transport
 
 Unblocked on the sigil side — `x25519` is there.
 
@@ -68,21 +89,21 @@ and before any parser lands. The note settles which RFC 9000 / 9001 surface majr
 carries and what it takes from sigil. It is a large surface, and the audits are a
 standing reminder that new wire parsers are where the bugs are, so every parser
 it adds ships with a fuzz harness.
-**Pinned**: 2.15.0. It had waited for a consumer needing multiplexed streams or
+**Pinned**: 2.16.0. It had waited for a consumer needing multiplexed streams or
 connection migration that Unix-socket IPC and TCP do not cover.
 
 ---
 
-## 2.16.0 — Shared-memory IPC transport (mmap-based)
+## 2.17.0 — Shared-memory IPC transport (mmap-based)
 
 Unix-socket IPC costs a syscall per message.
 
 **Gate: benchmark first.** Bench Unix-socket IPC at the consumers' message sizes
 against an mmap-ring prototype. If the syscall is not the bottleneck, the item
-moves to Non-goals with the numbers, and the road goes from 2.15 straight to
+moves to Non-goals with the numbers, and the road goes from 2.16 straight to
 3.0.0. Nobody has demonstrated that ceiling since the roadmap's first draft
 (2026-03).
-**Pinned**: 2.16.0, last, because it is the only item whose case is still
+**Pinned**: 2.17.0, last, because it is the only item whose case is still
 unmeasured.
 
 ---
@@ -104,14 +125,16 @@ Since 2.12.0 the four wider metrics hooks receive their third and fourth
 arguments as parameters; the globals are still written only for callbacks that
 read them, and are deprecated in [`semver.md`](semver.md). They go at 3.0.0.
 
-**Gate**: the P(-1) pass at the v3.0 cut (the last 2.16.x). Nothing else in 2.x
+**Gate**: the P(-1) pass at the v3.0 cut (the last 2.17.x). Nothing else in 2.x
 is scheduled to break.
 
 ---
 
 ## Waiting on upstream
 
-Nothing. Re-checked at 2.13.1 against cyrius 6.7.24 and the folds it ships.
+Nothing. Re-checked at 2.14.0 against cyrius 6.8.9 and the folds it ships. One
+number is left that the standard library could name, `shutdown(2)`'s in
+`src/ipc.cyr`: it is right as it is, and filed.
 
 ---
 

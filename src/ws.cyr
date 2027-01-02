@@ -1,7 +1,7 @@
 # majra/ws — WebSocket framing primitives (RFC 6455) over TCP
 #
 # Provides:
-#   - HTTP/1.1 upgrade handshake with SHA-1 + base64 (_ws_accept_upgrade)
+#   - HTTP/1.1 upgrade handshake (_ws_accept_upgrade), with lib/sha1.cyr's SHA-1
 #   - Frame read/write: text, binary, ping/pong, close
 #
 # ⚠ SCOPE — there is NO pub/sub bridge in this module.
@@ -20,156 +20,6 @@
 # SIGPIPE: every write in this module is lib/net.cyr's sock_send_all, so a peer
 # that reset the connection costs a -1 return, not the process: MSG_NOSIGNAL on
 # Linux, SO_NOSIGPIPE on macOS (2.13.3); agnos and Windows have no such signal.
-
-# --- SHA-1 Implementation (RFC 3174) ---
-# Required for WebSocket handshake: SHA1(client_key + magic_guid)
-
-var _sha1_h0 = 0x67452301;
-var _sha1_h1 = 0xEFCDAB89;
-var _sha1_h2 = 0x98BADCFE;
-var _sha1_h3 = 0x10325476;
-var _sha1_h4 = 0xC3D2E1F0;
-
-fn _majra_sha1_rotl32(x, n) {
-    x = x & 0xFFFFFFFF;
-    return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF;
-}
-
-# SHA-1 hash of data[0..len]. Returns ptr to 20-byte digest.
-# Prefixed in 2.7.1. The cyrius stdlib ships its own `sha1` in lib/sha1.cyr
-# with a DIFFERENT ARITY — `sha1(data, len, digest_out)` against this one's
-# `sha1(data, len)` — so a consumer linking both had calls silently bind to
-# whichever was included last, passing two arguments to a three-argument
-# function. `_sha1_rotl32` collided the same way. Both are internal to the
-# WebSocket upgrade handshake and appear in no public API listing, so the
-# rename is not a breaking change.
-fn _majra_sha1(data, len) {
-    var h0 = _sha1_h0;
-    var h1 = _sha1_h1;
-    var h2 = _sha1_h2;
-    var h3 = _sha1_h3;
-    var h4 = _sha1_h4;
-
-    # Pad message: append 0x80, zeros, then 64-bit BE length
-    var padded_len = ((len + 9 + 63) / 64) * 64;
-    var padded = fl_alloc(padded_len);
-    if (padded == 0) { return 0; }
-    memset(padded, 0, padded_len);
-    memcpy(padded, data, len);
-    store8(padded + len, 0x80);
-    # Store original length in bits as 64-bit BE at end
-    var bit_len = len * 8;
-    store8(padded + padded_len - 8, (bit_len >> 56) & 0xFF);
-    store8(padded + padded_len - 7, (bit_len >> 48) & 0xFF);
-    store8(padded + padded_len - 6, (bit_len >> 40) & 0xFF);
-    store8(padded + padded_len - 5, (bit_len >> 32) & 0xFF);
-    store8(padded + padded_len - 4, (bit_len >> 24) & 0xFF);
-    store8(padded + padded_len - 3, (bit_len >> 16) & 0xFF);
-    store8(padded + padded_len - 2, (bit_len >> 8) & 0xFF);
-    store8(padded + padded_len - 1, bit_len & 0xFF);
-
-    # Process each 64-byte block.
-    #
-    # The 80-entry message schedule comes from the FREELIST, per call.
-    #
-    # Originally it came from alloc() — the BUMP allocator, which never
-    # reclaims — so every handshake leaked 640 bytes and an unauthenticated
-    # peer could exhaust memory by reconnecting. 2.6.9 fixed that leak by
-    # switching to a module-level scratch buffer, which fixed the leak and
-    # broke REENTRANCY: sha1 is exported in all four dist bundles, so two
-    # consumer threads hashing concurrently interleaved writes into one
-    # schedule and both received a digest of neither message. fl_alloc fixes
-    # both — it is per-call like the original, and reclaimable unlike alloc.
-    var w = fl_alloc(640);
-    if (w == 0) { fl_free(padded); return 0; }
-    var block = 0;
-    while (block < padded_len) {
-        # Prepare message schedule (32-bit words stored in 64-bit slots)
-        var wi = 0;
-        while (wi < 16) {
-            var off = block + wi * 4;
-            var word = ((load8(padded+off) & 0xFF) << 24)
-            | ((load8(padded+off+1) & 0xFF) << 16)
-            | ((load8(padded+off+2) & 0xFF) << 8)
-            | (load8(padded+off+3) & 0xFF);
-            store64(w +wi * 8, word & 0xFFFFFFFF);
-            wi = wi + 1;
-        }
-        while (wi < 80) {
-            var xor_val = load64(w +(wi-3)*8) ^ load64(w +(wi-8)*8) ^ load64(w +(wi-14)*8) ^ load64(w +(wi-16)*8);
-            store64(w +wi * 8, _majra_sha1_rotl32(xor_val & 0xFFFFFFFF, 1));
-            wi = wi + 1;
-        }
-
-        var a = h0;
-        var b = h1;
-        var c = h2;
-        var d = h3;
-        var e = h4;
-
-        var ri = 0;
-        while (ri < 80) {
-            var f = 0;
-            var k = 0;
-            if (ri < 20) {
-                f = (b & c) | ((b ^ 0xFFFFFFFF) & d);
-                k = 0x5A827999;
-            } elif (ri < 40) {
-                f = b ^ c ^ d;
-                k = 0x6ED9EBA1;
-            } elif (ri < 60) {
-                f = (b & c) | (b & d) | (c & d);
-                k = 0x8F1BBCDC;
-            } else {
-                f = b ^ c ^ d;
-                k = 0xCA62C1D6;
-            }
-            f = f & 0xFFFFFFFF;
-            var temp = (_majra_sha1_rotl32(a, 5) + f + e + k + load64(w +ri*8)) & 0xFFFFFFFF;
-            e = d;
-            d = c;
-            c = _majra_sha1_rotl32(b, 30);
-            b = a;
-            a = temp;
-            ri = ri + 1;
-        }
-
-        h0 = (h0 + a) & 0xFFFFFFFF;
-        h1 = (h1 + b) & 0xFFFFFFFF;
-        h2 = (h2 + c) & 0xFFFFFFFF;
-        h3 = (h3 + d) & 0xFFFFFFFF;
-        h4 = (h4 + e) & 0xFFFFFFFF;
-        block = block + 64;
-    }
-
-    fl_free(padded);
-    fl_free(w);
-
-    # Output 20-byte digest in big-endian
-    var digest = fl_alloc(20);
-    if (digest == 0) { return 0; }
-    store8(digest, (h0>>24)&0xFF);
-    store8(digest+1, (h0>>16)&0xFF);
-    store8(digest+2, (h0>>8)&0xFF);
-    store8(digest+3, h0&0xFF);
-    store8(digest+4, (h1>>24)&0xFF);
-    store8(digest+5, (h1>>16)&0xFF);
-    store8(digest+6, (h1>>8)&0xFF);
-    store8(digest+7, h1&0xFF);
-    store8(digest+8, (h2>>24)&0xFF);
-    store8(digest+9, (h2>>16)&0xFF);
-    store8(digest+10, (h2>>8)&0xFF);
-    store8(digest+11, h2&0xFF);
-    store8(digest+12, (h3>>24)&0xFF);
-    store8(digest+13, (h3>>16)&0xFF);
-    store8(digest+14, (h3>>8)&0xFF);
-    store8(digest+15, h3&0xFF);
-    store8(digest+16, (h4>>24)&0xFF);
-    store8(digest+17, (h4>>16)&0xFF);
-    store8(digest+18, (h4>>8)&0xFF);
-    store8(digest+19, h4&0xFF);
-    return digest;
-}
 
 # --- WebSocket Constants ---
 var WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-5AB5DC11BE85";
@@ -239,17 +89,16 @@ fn _ws_accept_key(client_key) {
     if (combined == 0) { return 0; }
     memcpy(combined, client_key, klen);
     memcpy(combined + klen, WS_MAGIC_GUID, glen);
-    var digest = _majra_sha1(combined, klen + glen);
+    # lib/sha1.cyr's (2.14.0): it works in its own frame and can be called from
+    # several threads at once. majra had a SHA-1 of its own here before.
+    var digest[20];
+    sha1(combined, klen + glen, &digest);
     fl_free(combined);
-    if (digest == 0) { return 0; }
-    var accept = majra_base64_encode(digest, 20);
-    fl_free(digest);
-    return accept;
+    return majra_base64_encode(&digest, 20);
 }
 
 # --- WebSocket Frame ---
 
-# Send a text frame (unmasked, server->client).
 # Send a text frame (unmasked, server->client).
 # Returns 0 on success, -1 on failure.
 #
@@ -446,8 +295,10 @@ fn ws_send_pong(fd, data, len) {
 #   offset 0: pubsub (i64) — PubSub hub ptr
 #   offset 8: max_connections (i64)
 
+# Returns 0 when no memory is left.
 fn ws_bridge_new(pubsub_hub, max_connections) {
     var b = fl_alloc(16);
+    if (b == 0) { return 0; }
     store64(b, pubsub_hub);
     store64(b + 8, max_connections);
     return b;

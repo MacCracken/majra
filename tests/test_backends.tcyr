@@ -27,6 +27,7 @@ include "lib/sandhi.cyr"
 # keccak / random precede sigil — sigil 3.9.8's ML-DSA + AES-GCM surface
 # references shake256 / `_keccak_*` and `random_bytes` (single-pass fwd-ref).
 include "lib/keccak.cyr"
+include "lib/sha1.cyr"
 include "lib/random.cyr"
 
 # sys precedes sigil — sigil 3.12.18 (cyrius 6.6.4) routes `agnosys_uname`
@@ -210,10 +211,9 @@ fn _tb_hex_eq(buf, n, hex) {
 # One FIPS 180 vector per call: each digest is compared in its own frame, so a
 # deep-call clobber (quirk #1) cannot bleed one vector's result into another.
 fn _tb_sha1_is(data, len, hex) {
-    var d = _majra_sha1(data, len);
-    var ok = _tb_hex_eq(d, 20, hex);
-    if (d != 0) { fl_free(d); }
-    return ok;
+    var d[20];
+    sha1(data, len, &d);
+    return _tb_hex_eq(&d, 20, hex);
 }
 
 fn _tb_sha1_a_run(n, hex) {
@@ -224,9 +224,8 @@ fn _tb_sha1_a_run(n, hex) {
     return ok;
 }
 
-# 2.8.1: these used to assert only that the digest pointer was non-zero, which
-# _majra_sha1 always returns — no digest error could fail them. Byte-exact FIPS
-# 180 vectors, including the 55/56/64-byte padding boundaries (55 is the last
+# What the accept key stands on: lib/sha1.cyr since 2.14.0. Byte-exact FIPS 180
+# vectors, including the 55/56/64-byte padding boundaries (55 is the last
 # length whose 0x80 + 64-bit length fits one block; 56 spills into a second).
 fn test_sha1() {
     assert_eq(_tb_sha1_is("", 0, "da39a3ee5e6b4b0d3255bfef95601890afd80709"), 1, "sha1('') FIPS vector");
@@ -2563,6 +2562,232 @@ fn test_pg_query_offline() {
     println("  pg_query_offline: ok");
 }
 
+# --- 2.14.0: rows that are given back, dates of this world, and no memory -----
+
+# How many numbers in the `n` bytes at `p` lie between `lo` and `hi`.
+fn _tb_numbers_between(p, n, lo, hi) {
+    var found = 0;
+    var v = 0;
+    var i = 0;
+    while (i <= n) {
+        var c = 0;
+        if (i < n) { c = load8(p + i); }
+        if (c >= 48 && c <= 57) {
+            v = v * 10 + c - 48;
+        } else {
+            if (v >= lo && v <= hi) { found = found + 1; }
+            v = 0;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+# Queue the replies to `n` statements; the `bad`-th (from 1) is refused.
+fn _pg_replies(fd, n, bad) {
+    var i = 1;
+    while (i <= n) {
+        if (i == bad) { _pg_error_z(fd); }
+        else { _pg_ok_tail(fd); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn test_pg_workflow_calls() {
+    var buf = fl_alloc(65536);
+    var a = _tb_pair();
+    var b = rethi();
+    var conn = _mk_pg(b);
+
+    # Through 2.13.5 both dates came from the monotonic clock: since the last boot.
+    var t0 = time_epoch_ns() / 1000000;
+    _pg_ok_tail(a);
+    assert_eq(pg_save_workflow_def(conn, "wf", "n", "[]"), 0, "a definition is saved");
+    var t1 = time_epoch_ns() / 1000000;
+    var n = _tb_drain(a, buf, 65536);
+    assert(t0 > 1700000000000, "the wall clock is past 2023");
+    assert_eq(_tb_numbers_between(buf, n, t0, t1), 2, "created_at and updated_at are its milliseconds");
+
+    _pg_replies(a, 5, 0);
+    assert_eq(pg_init_workflow_tables(conn), 0, "the tables are there");
+    assert_eq(load64(conn), b, "and each of the five statements had its reply");
+    var bad = 1;
+    var told = 0;
+    while (bad <= 5) {
+        _pg_replies(a, 5, bad);
+        if (pg_init_workflow_tables(conn) == 0 - 1) { told = told + 1; }
+        bad = bad + 1;
+    }
+    assert_eq(told, 5, "a server that refuses any of them is reported (it was 0)");
+    _tb_drain(a, buf, 65536);
+
+    # A row leaves nothing behind but itself, and pg_row_free takes that.
+    fl_poison_enable();
+    _pg_row_null_hi(a);
+    _pg_ok_tail(a);
+    pg_row_free(pg_get_workflow_def(conn, "wf"));
+    var live0 = fl_live_count();
+    var bump0 = alloc_used();
+    var right = 0;
+    var i = 0;
+    while (i < 50) {
+        # Three rows, of which the first is the answer.
+        _pg_row_null_hi(a);
+        _pg_row_null_hi(a);
+        _pg_row_null_hi(a);
+        _pg_ok_tail(a);
+        var row = pg_get_workflow_def(conn, "wf");
+        if (row != 0 && vec_len(row) == 2 && streq(vec_get(row, 1), "hi") == 1) { right = right + 1; }
+        pg_row_free(row);
+        # None, and an error.
+        _pg_ok_tail(a);
+        if (pg_get_workflow_def(conn, "wf") == 0) { right = right + 1; }
+        _pg_error_z(a);
+        if (pg_get_workflow_def(conn, "wf") == 0) { right = right + 1; }
+        _tb_drain(a, buf, 65536);
+        i = i + 1;
+    }
+    assert_eq(right, 150, "pg_get_workflow_def: the row, no row, an error");
+    assert_eq(fl_live_count() - live0, 0, "and no block of the result stays (the rows did)");
+    assert_eq(alloc_used() - bump0, 0, "nor a byte of the bump heap");
+    assert_eq(pg_row_free(0), 0, "no row is nothing to give back");
+
+    # A row is whole or not there.
+    var d[16];
+    store8(&d, 0); store8(&d + 1, 2);
+    _pg_write_be32(&d, 2, 2);
+    store8(&d + 6, 97); store8(&d + 7, 98);
+    _pg_write_be32(&d, 8, 2);
+    store8(&d + 12, 99); store8(&d + 13, 100);
+    var refused = 0;
+    var kept = 0;
+    var got = 0;
+    while (got == 0 && refused < 20) {
+        live0 = fl_live_count();
+        fl_fail_after(refused);
+        got = _pg_parse_row(&d, 14);
+        fl_fail_after(0 - 1);
+        if (got == 0) {
+            refused = refused + 1;
+            if (fl_live_count() != live0) { kept = kept + 1; }
+        }
+    }
+    assert(refused >= 3 && kept == 0, "a row that there is no memory for is none, and keeps nothing");
+    if (got != 0) { assert_eq(streq(vec_get(got, 1), "cd"), 1, "and is whole when there is"); }
+    pg_row_free(got);
+    fl_poison_disable();
+
+    pg_close(conn);
+    sock_close(a);
+    assert_eq(pg_init_workflow_tables(conn), 0 - 1, "a closed connection is reported too");
+    fl_free(conn);
+    fl_free(buf);
+    println("  pg_workflow_calls: ok");
+}
+
+fn test_backends_without_memory() {
+    fl_poison_enable();
+    fl_fail_after(0);
+    var e0 = majra_base64_encode("abc", 3);
+    var d0 = majra_base64_decode("YWJj", 4);
+    fl_fail_after(1);
+    var live0 = fl_live_count();
+    var d1 = majra_base64_decode("YWJj", 4);
+    fl_fail_after(0 - 1);
+    assert(e0 == 0 && d0 == 0 && d1 == 0, "base64 without memory is 0");
+    assert_eq(fl_live_count() - live0, 0, "and keeps nothing");
+
+    # Signing: 0 at each block that is refused.
+    var sk = fl_alloc(64);
+    var pk = fl_alloc(32);
+    ed25519_generate_keypair(sk, pk);
+    var e = envelope_new(str_from("a"), TARGET_TOPIC, str_from("t"), str_from("p"));
+    signed_envelope_free(signed_envelope_new(e, sk, pk));
+    var refused = 0;
+    var kept = 0;
+    var se = 0;
+    while (se == 0 && refused < 50) {
+        live0 = fl_live_count();
+        fl_fail_after(refused);
+        se = signed_envelope_new(e, sk, pk);
+        fl_fail_after(0 - 1);
+        if (se == 0) {
+            refused = refused + 1;
+            if (fl_live_count() != live0) { kept = kept + 1; }
+        }
+    }
+    assert(refused >= 4 && kept == 0, "signed_envelope_new without memory is 0, and keeps nothing");
+    assert_eq(signed_envelope_verify_anchored(se, pk), 0, "with it the envelope verifies");
+    fl_fail_after(0);
+    var rc = signed_envelope_verify_anchored(se, pk);
+    fl_fail_after(0 - 1);
+    assert_eq(rc, 3, "verifying without memory is a refusal, never a pass");
+    signed_envelope_free(se);
+
+    # A message that cannot be handed out is not counted as received either.
+    var key[32];
+    memset(&key, 9, 32);
+    var a = _tb_pair();
+    var b = rethi();
+    var ini = encrypted_ipc_new(a, &key, ENCRYPTED_IPC_INITIATOR);
+    var rsp = encrypted_ipc_new(b, &key, ENCRYPTED_IPC_RESPONDER);
+    encrypted_ipc_send(ini, "one", 3);
+    var t1, v1 = encrypted_ipc_recv(rsp);
+    encrypted_ipc_payload_free(v1);
+    live0 = fl_live_count();
+    var seen = load64(rsp + 48);
+    var bad = 0;
+    var n = 0;
+    while (n < 4) {
+        # The frame takes two blocks, its text and the answer one each.
+        encrypted_ipc_send(ini, "two", 3);
+        fl_fail_after(n);
+        var t2, v2 = encrypted_ipc_recv(rsp);
+        fl_fail_after(0 - 1);
+        if (is_err_result(t2) == 0 || load64(rsp + 48) != seen) { bad = bad + 1; }
+        # A frame refused before its body was read leaves that on the socket.
+        if (n == 0) { var skip[64]; _tb_drain(b, &skip, 64); }
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "encrypted_ipc_recv without memory is Err, and the window stays");
+    assert_eq(fl_live_count() - live0, 0, "and no block is kept");
+    encrypted_ipc_send(ini, "six", 3);
+    var t3, v3 = encrypted_ipc_recv(rsp);
+    assert_eq(is_err_result(t3), 0, "the next message is received");
+    if (is_err_result(t3) == 0) {
+        assert_eq(memeq(load64(v3 + 8), "six", 3), 1, "whole");
+        encrypted_ipc_payload_free(v3);
+    }
+    encrypted_ipc_close(ini);
+    encrypted_ipc_close(rsp);
+
+    # /fleet and /ratelimit say so.
+    var admin = majra_admin_new(chb_tracker_new(heartbeat_config_default()), ratelimit_new(1, 2));
+    fl_fail_after(0);
+    var fj, flen = _admin_fleet_json(admin, default_alloc());
+    var rj, rn = _admin_ratelimit_json(admin, 0, default_alloc());
+    fl_fail_after(0 - 1);
+    assert(memeq(fj, "{\"error\":\"out of memory\"}", flen) == 1 && flen == 25, "/fleet without memory says so");
+    assert(rj == fj && rn == flen, "and /ratelimit");
+
+    # A reply array that there is no memory for loses the framing.
+    var ra = _tb_pair();
+    var rb = rethi();
+    var conn = _mk_conn(rb);
+    sock_send_all(ra, "*2\r\n:1\r\n:2\r\n", 12);
+    fl_fail_after(1);
+    var arr = _resp_read_reply(conn);
+    fl_fail_after(0 - 1);
+    assert(arr == 0 && redis_is_alive(conn) == 0, "an array reply without memory poisons the connection");
+    redis_close(conn);
+    sock_close(ra);
+    fl_free(sk);
+    fl_free(pk);
+    fl_poison_disable();
+    println("  backends_without_memory: ok");
+}
+
 # ---- threaded tests: keep these LAST (the allocator/LIFO checks above assume
 # no thread has run yet) ----
 
@@ -3486,6 +3711,20 @@ fn test_pg_connect_tls() {
     println("  pg_connect_tls: ok");
 }
 
+# Run a test that rests on a freed block's address coming back at the next
+# fl_alloc. In a build with CYRIUS_POISON=1 freed blocks wait first, which is how a
+# use after free is caught, so the waiting is switched off for these tests alone.
+fn _where_blocks_come_back(test) {
+    #ifdef CYRIUS_POISON
+    var usual = poison_queue_set(0);
+    #endif
+    fncall0(test);
+    #ifdef CYRIUS_POISON
+    poison_queue_set(usual);
+    #endif
+    return 0;
+}
+
 fn main() {
     alloc_init();
     fl_init();
@@ -3531,10 +3770,12 @@ fn main() {
     test_admin_handler();
     test_admin_host_gate();
     test_admin_serve_over_tcp();
-    test_resp_reply_free();
+    _where_blocks_come_back(&test_resp_reply_free);
     test_resp_strict_integers();
     test_redis_no_bump_growth();
     test_pg_query_offline();
+    test_pg_workflow_calls();
+    test_backends_without_memory();
     test_ws_frame_bytes();
     test_ws_sigpipe();
     test_ws_handshake_parse();

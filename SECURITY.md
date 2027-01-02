@@ -62,6 +62,7 @@ responsibly:
 - Concurrent types use the stdlib mutex (futex-backed) and atomics.
 - Keyed collections that grow per client have caller-driven eviction; every block the API hands out has a release function (2.11.0).
 - Network protocols (RESP, PostgreSQL, WebSocket) implemented from scratch.
+- A call that runs out of memory says so: a limiter refuses, verifying a signature fails, and nothing is written (2.14.0).
 - IPC encryption uses AES-256-GCM framing with monotonic nonces.
 - Fuzz testing (`cyrius fuzz`) targets queue, pub/sub, and heartbeat.
 - Compiler is self-hosting with byte-identical verification.
@@ -70,9 +71,10 @@ responsibly:
 
 - [`docs/development/threat-model.md`](docs/development/threat-model.md) — trust
   boundaries and the full per-module attack-surface table.
-- [`docs/audit/`](docs/audit/) — the five P(-1) hardening audits: 2026-08-22
+- [`docs/audit/`](docs/audit/) — the six P(-1) hardening audits: 2026-08-22
   (115 findings) and its second pass (68, 50 of them regressions the first
   pass's repairs introduced), 2026-09-15 (130), 2026-10-15 (12, after two
-  toolchain language bumps), and 2026-10-31 (4, before the 2.13.0 cut).
+  toolchain language bumps), 2026-10-31 (4, before the 2.13.0 cut), and
+  2027-01-02 (12, with the move to cyrius 6.8.9).
 - [`docs/development/semver.md`](docs/development/semver.md) — what a security
   fix may and may not change in a patch release.

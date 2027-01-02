@@ -37,7 +37,8 @@ include "src/dag.cyr"
 # separately via the [lib.backends] profile in cyrius.cyml — see
 # dist/majra-backends.cyr. Consumers who don't need network transports
 # pull dist/majra.cyr and get the lean core engine. Tests run via
-# tests/test_backends.tcyr and tests/test_live.tcyr.
+# tests/test_backends.tcyr and tests/test_live.tcyr. So is src/crew.cyr, which
+# stands alone in dist/majra-crew.cyr (tests/test_crew.tcyr).
 
 # =============================================================================
 # Tests
@@ -280,7 +281,11 @@ fn test_heartbeat() {
 
     # Re-registering an id refreshes the node IN PLACE (2.8.2) and frees the
     # scratch NodeState it built. The freelist is LIFO per size class, so the
-    # block re-register borrowed must come straight back.
+    # block re-register borrowed must come straight back. Under CYRIUS_POISON=1
+    # freed blocks wait first, so the waiting is off here.
+    #ifdef CYRIUS_POISON
+    var usual = poison_queue_set(0);
+    #endif
     var htr = hb_tracker_new(heartbeat_config_default());
     hb_register(htr, "n1", 1);
     var old_ns = hb_get(htr, "n1");
@@ -291,6 +296,9 @@ fn test_heartbeat() {
     var probe = fl_alloc(56);
     assert_eq(probe, spare, "hb re-register frees its scratch NodeState");
     fl_free(probe);
+    #ifdef CYRIUS_POISON
+    poison_queue_set(usual);
+    #endif
     assert_eq(hb_get(htr, "n1"), old_ns, "hb re-register refreshes the node in place");
     assert_eq(load64(hb_get(htr, "n1") + 16), 2, "hb re-register new metadata");
     assert_eq(hb_len(htr), 1, "hb re-register keeps one node");
@@ -301,7 +309,7 @@ fn test_heartbeat() {
     var buf = fl_alloc(16);
     memcpy(buf, "node-owned", 11);
     hb_register(hto, buf, 7);
-    memcpy(buf, "XXXX-XXXXX", 11);
+    memcpy(buf, "zzzz-zzzzz", 11);
     fl_free(buf);
     assert(hb_get(hto, "node-owned") != 0, "hb key survives the caller freeing its id buffer");
     assert_eq(hb_heartbeat(hto, "node-owned"), 1, "hb heartbeat finds the owned key");

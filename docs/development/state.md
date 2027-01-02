@@ -6,7 +6,7 @@ type: state
 
 # Current State — majra
 
-> **Last refresh**: 2026-12-30 (2.13.5) | **Refresh cadence**: every release (ideally bumped by the release post-hook).
+> **Last refresh**: 2027-01-02 (2.14.0) | **Refresh cadence**: every release (ideally bumped by the release post-hook).
 > **What this file is**: volatile state. The companion `CLAUDE.md` holds durable rules; this file holds whatever drifts release-to-release. Per [first-party-documentation § CLAUDE.md](https://github.com/MacCracken/agnosticos/blob/main/docs/development/planning/first-party-documentation.md#claudemd), version numbers, test counts, consumer lists, and in-flight work all live here, not in `CLAUDE.md`.
 
 ---
@@ -15,24 +15,26 @@ type: state
 
 | File | Value | Source |
 |---|---|---|
-| `VERSION` | **2.13.5** | single source of truth |
+| `VERSION` | **2.14.0** | single source of truth |
 | `cyrius.cyml [package].version` | `${file:VERSION}` | reads `VERSION` |
-| Latest git tag | `2.13.4` (2.13.5 pending tag) | release workflow asserts `VERSION == tag` |
+| Latest git tag | `2.13.5` (2.14.0 pending tag) | release workflow asserts `VERSION == tag` |
 
 ## Toolchain
 
 | Pin | Value | Source |
 |---|---|---|
-| Cyrius | **6.7.24** | `cyrius.cyml [package].cyrius` |
-| Cyrius floor, every profile | **≥ 6.7.21** | since 2.13.1: `fl_allocator()` arrived there, in the release whose vec and map growth frees the outgrown buffer itself ([cyrius-quirks.md](cyrius-quirks.md) #14). Measured on 6.7.18, 6.7.20 (refused) and 6.7.21–6.7.24 |
+| Cyrius | **6.8.9** | `cyrius.cyml [package].cyrius` |
+| Cyrius floor, every profile but the crew's | **≥ 6.8.9** | since 2.14.0: `map_free_a()` arrived there. `dist/majra-crew.cyr` builds on 6.7.24 too |
+| Earlier floor, every profile | ≥ 6.7.21 | 2.13.1 to 2.13.5: `fl_allocator()` arrived there, in the release whose vec and map growth frees the outgrown buffer itself ([cyrius-quirks.md](cyrius-quirks.md) #14). Measured on 6.7.18, 6.7.20 (refused) and 6.7.21–6.7.24 |
 | Earlier floor for `signed`/`backends` | ≥ 6.4.64 | historical — sigil 3.12.x calls `thread_local_alloc()`, absent before 6.4.64. Since 2.6.8 this is no longer a *pairing* constraint: sigil is a folded stdlib module, so the cyrius pin and the sigil version are one knob |
-| aarch64 cross-build (`cycc_aarch64`) | **run in CI since 2.12.2** — the `aarch64-qemu` job cross-builds the four suites and runs each 25× under `qemu-aarch64`, then the fuzz harnesses and examples once. Since 2.12.3 the job runs a pinned qemu 11.1.3 (Debian's static build, hash-checked), not the runner's 8.2.2, whose `EFAULT` race failed the patra-queue stall test. Soaks and the benchmark binary stay by hand (most releases since 2.7.3, last at 2.13.1 under 6.7.24) | `.github/workflows/ci.yml` job "aarch64 under qemu-user" and step "Cross-build gate (aarch64, agnos)" |
-| agnos cross-build (`--agnos`) | **all four bundles and all four suites build** — `backends` and `patra-queue` since 2.12.2, when they moved to the per-target wrappers; CI's cross-build gate covers them. No agnos runner, so this proves linking, not behaviour | `.github/workflows/ci.yml` step "Cross-build gate (aarch64, agnos)" |
-| Windows (`--win`) | **all five bundles** since 2.13.3 (the relay bundle at 2.13.2). CI builds every suite, fuzz harness and example and runs them under wine (Ubuntu 24.04's 9.0), the suites 10× and the relay bundle's 25×. By hand at 2.13.3: wine 11.23, and a real machine, Windows 10.0.26300 | `.github/workflows/ci.yml` job "Windows (wine)"; `tests/windows.sh` |
+| aarch64 cross-build (`cycc_aarch64`) | **run in CI since 2.12.2** — the `qemu-user` job (`aarch64-qemu` until 2.14.0) cross-builds the suites and runs each 25× under `qemu-aarch64`, then the fuzz harnesses and examples once. Since 2.12.3 the job runs a pinned qemu 11.1.3 (Debian's static build, hash-checked), not the runner's 8.2.2, whose `EFAULT` race failed the patra-queue stall test. Soaks and the benchmark binary stay by hand (most releases since 2.7.3, last at 2.13.1 under 6.7.24) | `.github/workflows/ci.yml` job "qemu-user" and step "Cross-build gate (aarch64, riscv64, agnos)" |
+| riscv64 cross-build (`cycc_riscv64`) | **all six bundles, run in CI since 2.14.0** — the same job and the same loops, under `qemu-riscv64`. Not run on a board | the same |
+| agnos cross-build (`--agnos`) | **all six bundles and all six suites build**; CI's cross-build gate covers them. CI has no agnos, so there this proves linking. **By hand at 2.14.0**: core, expanded, relay and crew suites clean on agnos 1.59.2 in QEMU with four processors; patra-queue misses three time limits, backends stops at `sys_socketpair` ([testing.md](../guides/testing.md) § agnos) | `.github/workflows/ci.yml` step "Cross-build gate (aarch64, riscv64, agnos)" |
+| Windows (`--win`) | **all six bundles**, five since 2.13.3 (the relay bundle at 2.13.2). CI builds every suite, fuzz harness and example and runs them under wine (Ubuntu 24.04's 9.0), the suites 10× and the two small bundles' 25×. By hand at 2.14.0: wine 11.23. By hand at 2.13.3: wine 11.23, and a real machine, Windows 10.0.26300 | `.github/workflows/ci.yml` job "Windows (wine)"; `tests/windows.sh` |
 
 > **Cyrius 6.x build workflow**: stdlib provisioning is split from git-dep
 > resolution. Run `cyrius lib sync --full` (copies the version-pinned snapshot —
-> **124 files under 6.7.24**, 113 top-level + 11 under `lib/unicode/`; 113 files
+> **131 files under 6.8.9**, 120 top-level + 11 under `lib/unicode/`; 124 under 6.7.24, 113 files
 > under 6.6.20–6.7.18 — into `./lib/`)
 > **before** `cyrius deps`, and build
 > with `cyrius build --no-deps` so the build's auto-`deps` doesn't perturb the
@@ -40,7 +42,7 @@ type: state
 > `cyrius lib sync` copies only the declared `[deps].stdlib` *subset* and omits
 > the toolchain modules sigil/sandhi reach into that the list does not name
 > (`ct`/`keccak`/`result`/`slice`/`sync` among them; the bare subset is
-> 56 files at 6.7.24, 54 at 6.6.20–6.7.18, 53 at 6.6.6, 52 at 6.6.4).
+> 58 files at 6.8.9, 56 at 6.7.24, 54 at 6.6.20–6.7.18, 53 at 6.6.6, 52 at 6.6.4).
 > A missing toolchain module compiles to a runtime `ud2` (**SIGILL, not a build
 > error**). CI + release both run `cyrius lib sync --full`.
 >
@@ -59,13 +61,14 @@ type: state
 
 | Dep | Resolved version | Pull path | Used by |
 |---|---|---|---|
-| `lib/sigil.cyr` | **3.14.9** (stdlib fold; 3.13.15 at 6.7.18, 3.13.11 at 6.7.9, 3.13.10 at 6.6.20, 3.13.3 at 6.6.9, 3.12.18 at 6.6.4–6.6.6) | `[deps].stdlib` → `cyrius lib sync --full` | `src/ipc_encrypted.cyr` (`aes_gcm_*`, `hkdf`), `src/signed_envelope.cyr` (`ed25519_*`), `src/postgres_backend.cyr` (`hmac_sha256`, `sha256`, since 2.13.0) — 9 functions in all. **Moved off `[deps.sigil]` at 2.6.8** — see below. Since 3.12.18 sigil itself reaches into `lib/sys.cyr` (`sys_uname`), so `sys` must be *present* in any hand-written include list — order is not load-bearing; forward references resolve via the fixup table ([cyrius-quirks.md](cyrius-quirks.md) #2) |
-| `lib/patra.cyr` | **1.17.3** (stdlib fold; 1.16.6 at 6.7.18, 1.16.0 at 6.7.9, 1.15.2 at 6.6.20. Since 1.17.0 a new queue file is created `0600`, and a failed before-image read refuses the write instead of logging zeros — 1.16.5 / 1.16.6 answer -1 for a TEXT cell with no valid length, which `src/patra_queue.cyr` read as its legacy-STR signal until 2.12.1) | `cyrius lib sync --full` | `src/patra_queue.cyr` (durable queue) |
-| `lib/sandhi.cyr` | **1.14.10** (stdlib fold; 1.13.7 at 6.7.18, 1.10.9 at 6.7.9, 1.10.8 at 6.6.20 — no API change for a server caller) | `cyrius lib sync --full` | `src/admin.cyr` (`HTTP_*` consts, `sandhi_server_*` server API) |
-| `lib/sakshi.cyr` | **2.7.1** (stdlib fold; 2.5.10 at 6.7.18, 2.5.8 at 6.7.9, 2.5.7 at 6.6.20) | `cyrius lib sync --full` | structured logging, pulled transitively by patra, sandhi and, since sigil 3.14.9, sigil. majra's own `src/` calls no sakshi symbol. **Moved off `[deps.sakshi]` at the 6.5.18 pin** |
+| `lib/sigil.cyr` | **3.16.5** (stdlib fold; 3.14.9 at 6.7.24, 3.13.15 at 6.7.18, 3.13.11 at 6.7.9, 3.13.10 at 6.6.20, 3.13.3 at 6.6.9, 3.12.18 at 6.6.4–6.6.6) | `[deps].stdlib` → `cyrius lib sync --full` | `src/ipc_encrypted.cyr` (`aes_gcm_*`, `hkdf`), `src/signed_envelope.cyr` (`ed25519_*`), `src/postgres_backend.cyr` (`hmac_sha256`, `sha256`, since 2.13.0) — 9 functions in all. **Moved off `[deps.sigil]` at 2.6.8** — see below. Since 3.12.18 sigil itself reaches into `lib/sys.cyr` (`sys_uname`), so `sys` must be *present* in any hand-written include list — order is not load-bearing; forward references resolve via the fixup table ([cyrius-quirks.md](cyrius-quirks.md) #2) |
+| `lib/patra.cyr` | **1.17.10** (stdlib fold; 1.17.3 at 6.7.24, 1.16.6 at 6.7.18, 1.16.0 at 6.7.9, 1.15.2 at 6.6.20. Since 1.17.0 a new queue file is created `0600`, and a failed before-image read refuses the write instead of logging zeros — 1.16.5 / 1.16.6 answer -1 for a TEXT cell with no valid length, which `src/patra_queue.cyr` read as its legacy-STR signal until 2.12.1) | `cyrius lib sync --full` | `src/patra_queue.cyr` (durable queue) |
+| `lib/sandhi.cyr` | **1.15.0** (stdlib fold; 1.14.10 at 6.7.24, 1.13.7 at 6.7.18, 1.10.9 at 6.7.9, 1.10.8 at 6.6.20 — no API change for a server caller) | `cyrius lib sync --full` | `src/admin.cyr` (`HTTP_*` consts, `sandhi_server_*` server API) |
+| `lib/sakshi.cyr` | **2.7.5** (stdlib fold; 2.7.1 at 6.7.24, 2.5.10 at 6.7.18, 2.5.8 at 6.7.9, 2.5.7 at 6.6.20) | `cyrius lib sync --full` | structured logging, pulled transitively by patra, sandhi and, since sigil 3.14.9, sigil. majra's own `src/` calls no sakshi symbol. **Moved off `[deps.sakshi]` at the 6.5.18 pin** |
 | `lib/chrono.cyr` | (stdlib fold) | `[deps].stdlib` (declared at 2.7.1) → `cyrius lib sync --full` | **direct since 2.7.3** — `src/envelope.cyr` (`clock_now_ns`, `clock_epoch_ns`, `sleep_ms`, behind `time_now_ns` / `time_epoch_ns` / `_majra_sleep_ns`). Fourteen entry points reach it: thirteen gained the include at 2.7.3, each right after `lib/syscalls.cyr`; `tests/test_backends.tcyr` already had it. `examples/pubsub_tiers.cyr` does not reach envelope/dag and needs none. Core and signed sidecars name it; admin / backends reach it through sandhi (all four named it 2.7.1 → 2.9.2). Was transitive-only before the raw-syscall sweep |
 | `lib/sys.cyr` | (stdlib fold) | `[deps].stdlib` (declared at 2.7.3) → `cyrius lib sync --full` | transitive — sigil's `agnosys_uname` routes through `sys_uname` (since 3.12.18), and sigil ≥ 3.13 includes `lib/sys.cyr` itself. majra's own `src/` calls no `lib/sys.cyr` symbol. Declared so `cyrius audit` / `cyrius bench` (which prepend the declared list) build clean and a bare `cyrius lib sync` copies it; no sidecar names it since 2.9.3 (6.6.18's compile-verified sidecars), all four did before. `tests/test_backends.tcyr` includes it before `lib/sigil.cyr` — without it the build reported `OK` and lowered `sys_uname` to a trapping `ud2` |
 | `lib/ct.cyr` | (stdlib fold) | `cyrius lib sync --full` | `src/signed_envelope.cyr`, `src/ipc_encrypted.cyr` (`ct_eq_bytes_lens`), `src/postgres_backend.cyr` (`ct_eq_bytes`, since 2.13.0) |
+| `lib/sha1.cyr` | (stdlib) | `cyrius lib sync --full` | `src/ws.cyr` (`sha1`, for the handshake's accept key) since 2.14.0; majra had its own before |
 | `lib/tls.cyr` | (stdlib fold) | `cyrius lib sync --full` | **direct since 2.13.0** — `src/postgres_backend.cyr` (`pg_connect_tls`); sandhi also calls and includes it |
 
 > **Why sigil stopped being a git dep (2.6.8).** `distlib` classifies a declared
@@ -79,30 +82,36 @@ type: state
 > same move sakshi made at 6.5.18, under the same rule — see the ⚠ note in
 > `cyrius.cyml`, and [`dependency-watch.md`](dependency-watch.md).
 
-Lockfile (`cyrius.lock`) carries SHA-256 over **124** resolved files — the whole
-`lib sync --full` snapshot (113 top-level + 11 under `lib/unicode/`), **sorted**, plus a
-`cyrius<TAB>6.7.24` trailer stamping the pin. Both are 6.6.x resolver changes:
+Lockfile (`cyrius.lock`) carries SHA-256 over **131** resolved files — the whole
+`lib sync --full` snapshot (120 top-level + 11 under `lib/unicode/`), **sorted**, plus a
+`cyrius<TAB>6.8.9` trailer stamping the pin. Both are 6.6.x resolver changes:
 6.6.3 sorts the lock (readdir order could not verify across filesystems), and
 6.6.4 stamps the pin and **refuses** a stdlib leaf whose snapshot hash moved
 under an unchanged pin (`cyrius deps --relock` is the explicit accept). The
+2.14.0 pin move (6.7.24 → 6.8.9) rewrote 104 lines and added 7. The
 2.13.1 pin move (6.7.18 → 6.7.24) rewrote 92 hashes and added 11 (2.12.1's,
 6.7.9 → 6.7.18, rewrote 66; 2.10.0's, 6.6.20 → 6.7.9, rewrote 67);
 6.7.6's `cyrius deps --locked` (check, write nothing) agrees. **No commit-pin
 line since 2.6.8** (zero git deps). A bare `cyrius deps` into an *empty* `lib/`
 resolves only the declared `[deps].stdlib` subset — how 2.7.2 shipped a
 66-entry lock — so always `lib sync --full` first. CI's `cyrius deps --verify`
-enforces match: 124 verified, 0 failed.
+enforces match: 131 verified, 0 failed.
 
 ## Build footprint
 
 | Target | Lines | Bytes |
 |---|---|---|
-| `dist/majra.cyr` (core) | 6,640 | 242 KB |
-| `dist/majra-signed.cyr` | 6,905 | 254 KB |
-| `dist/majra-admin.cyr` | 6,978 | 256 KB |
-| `dist/majra-backends.cyr` | 11,059 | 410 KB |
-| `dist/majra-relay.cyr` | 1,755 | 66 KB |
-| `src/` total | 11,858 lines across 23 files (2.13.5; 11,768 at 2.13.4) | — |
+| `dist/majra.cyr` (core) | 6,726 | 243 KB |
+| `dist/majra-signed.cyr` | 6,997 | 256 KB |
+| `dist/majra-admin.cyr` | 7,073 | 258 KB |
+| `dist/majra-backends.cyr` | 11,024 | 409 KB |
+| `dist/majra-relay.cyr` | 1,689 | 63 KB |
+| `dist/majra-crew.cyr` | 332 | 11 KB |
+| `src/` total | 12,145 lines across 24 files (2.14.0; 11,858 in 23 at 2.13.5) | — |
+
+> 2.14.0, programs as CI builds them, against 2.13.5 on 6.7.24 without dead code: `build/majra`
+> 224,728 → 105,064 B, the relay bundle's suite 165,328 → 62,192 B, the backends suite 1,639,456 →
+> 625,528 B. Since cyrius 6.8.6 a program leaves out what it does not use by default.
 
 > 2.13.1: `src/` −52 lines (majra's own freelist `Allocator`, the two frees and the
 > compaction calls are gone). `build/majra`, dead code eliminated as CI builds it:
@@ -122,27 +131,29 @@ enforces match: 124 verified, 0 failed.
 | Suite | Entry point | Assertions | Notes |
 |---|---|---|---|
 | Core | `src/main.cyr` (binary self-tests) | 205 | runs as part of `cyrius build` smoke; 203 → 205 at 2.12.0 (null-handle `*_evict_to`) |
-| Expanded | `tests/test_core.tcyr` | 778 | broader unit coverage. 757 → 778 at 2.13.5 (a relay given back, a relay with no memory left); 754 → 757 at 2.13.3 (a wait compares 4 bytes); 736 → 754 at 2.13.1 (freelist vecs and maps free an outgrown buffer once; key churn with live keys in the table); 668 → 727 at 2.12.0 (the key cap, LRU order, ties and the no-scratch fallback, select-vs-sort, the sliding-window twin, wider metrics hooks incl. four threads); 727 → 736 at 2.13.0 (the namespace builders' released strings); 775 under qemu, where one x86-only test's three asserts do not run. Per-release growth is in the CHANGELOG |
-| Backends | `tests/test_backends.tcyr` | 632 | redis / pg / ws / aes-gcm / signed_envelope / admin; 616 → 632 at 2.13.4 (closing an encrypted connection while another thread sends, and from two threads); 605 → 616 at 2.13.3 (a shutdown wakes a parked reader and writer, the admin endpoint over TCP); 610 and 2 skipped on Windows, where the Unix-socket tests are replaced by the error they answer; 547 → 557 at 2.10.1 (P(-1): mixed-seed sk, admin arena, strict RESP integers); 557 → 605 at 2.13.0 (SCRAM: RFC 7677 vector, server-first refusals, a fake SCRAM server over plaintext and TLS; pooled TLS arenas) |
+| Expanded | `tests/test_core.tcyr` | 849 | broader unit coverage. 778 → 849 at 2.14.0 (40 calls and a workflow refused each of their memory blocks in turn, sweeps and hooks); 757 → 778 at 2.13.5 (a relay given back, a relay with no memory left); 754 → 757 at 2.13.3 (a wait compares 4 bytes); 736 → 754 at 2.13.1 (freelist vecs and maps free an outgrown buffer once; key churn with live keys in the table); 668 → 727 at 2.12.0 (the key cap, LRU order, ties and the no-scratch fallback, select-vs-sort, the sliding-window twin, wider metrics hooks incl. four threads); 727 → 736 at 2.13.0 (the namespace builders' released strings); 846 under qemu, where one x86-only test's three asserts do not run. Per-release growth is in the CHANGELOG |
+| Backends | `tests/test_backends.tcyr` | 657 | redis / pg / ws / aes-gcm / signed_envelope / admin; 632 → 657 at 2.14.0 (the PostgreSQL workflow calls: dates, refusals, nothing kept; no memory in the crypto, the clients and the admin endpoint); 616 → 632 at 2.13.4 (closing an encrypted connection while another thread sends, and from two threads); 605 → 616 at 2.13.3 (a shutdown wakes a parked reader and writer, the admin endpoint over TCP); 635 and 2 skipped on Windows, where the Unix-socket tests are replaced by the error they answer; 547 → 557 at 2.10.1 (P(-1): mixed-seed sk, admin arena, strict RESP integers); 557 → 605 at 2.13.0 (SCRAM: RFC 7677 vector, server-first refusals, a fake SCRAM server over plaintext and TLS; pooled TLS arenas) |
 | Patra-queue | `tests/test_patra_queue.tcyr` | 113 | 101 → 113 at 2.13.1 (eight of the eleven page reads of an enqueue failed in turn: refused, and every committed byte as it was); 71 → 82 at 2.12.1 (a corrupt TEXT ref is not delivered); 82 → 88 at 2.12.2 (the stall test tells a refused enqueue from a lost job); 88 → 101 at 2.12.4 (one handle shared by three threads, a corrupt job failed rather than blocking the queue, open/close bump growth). Separate entry — split out at 2.4.0 to stay under the then-16384 cc5 fixup cap (the table starts at 1,048,576 and grows on demand at the 6.7.24 pin — growable since cyrius 6.2.0); split kept as documented architecture |
-| Relay bundle | `tests/test_relay_bundle.tcyr` | 111 | new at 2.13.2; 106 → 111 at 2.13.5 (a relay given back). The only suite that includes a bundle (`dist/majra-relay.cyr`) instead of `src/`. `tests/relay-targets.sh` runs it on x86_64, aarch64 and Windows and compares the outputs byte for byte |
-| **CI total** | | **1,839** | |
-| Live integration | `tests/test_live.tcyr` | 47 | requires Redis + PostgreSQL configured as CI's live job does (scram-sha-256, ssl on) — see testing.md § Live Test Setup for the docker recipe; 7 Redis + 6 PostgreSQL categories, SCRAM and TLS since 2.13.0 |
+| Relay bundle | `tests/test_relay_bundle.tcyr` | 111 | new at 2.13.2; 106 → 111 at 2.13.5 (a relay given back). It includes the bundle (`dist/majra-relay.cyr`) instead of `src/`. `tests/relay-targets.sh` runs it on x86_64, aarch64, riscv64 and Windows and compares the outputs byte for byte |
+| Crew | `tests/test_crew.tcyr` | 44 | new at 2.14.0, on `dist/majra-crew.cyr`, run and compared by the same script |
+| **CI total** | | **1,979** | CI runs them natively four times: plain, `CYRIUS_POISON=1`, `CYRIUS_BOUNDS=1` and `CYRIUS_RELEASE=1` (2.14.0) |
+| Live integration | `tests/test_live.tcyr` | 48 | requires Redis + PostgreSQL configured as CI's live job does (scram-sha-256, ssl on) — see testing.md § Live Test Setup for the docker recipe; 7 Redis + 6 PostgreSQL categories, SCRAM and TLS since 2.13.0 |
 | Fuzz harnesses | `fuzz/*.fcyr` | 3 binaries | model/oracle-checked since 2.8.2; `<harness> [iterations] [seed]`, seed printed; CI runs 500 iterations × 10 s timeout |
-| Benchmarks | `benches/bench_all.bcyr` | 20 targets (`ratelimit_evict_to` since 2.12.0) | history in `bench-history.csv` (tracked; rows for 2.8.0, 2.8.1, 2.10.0, 2.10.1, 2.11.0, 2.12.0, 2.12.1, 2.12.3, 2.13.0). Rows taken on different days and loads are not comparable, so a release head-to-head rebuilds the prior tree and runs interleaved A/B |
+| Benchmarks | `benches/bench_all.bcyr` | 22 targets (`ratelimit_evict_to` since 2.12.0, `crew_do_2` and `crew_do_8` since 2.14.0) | history in `bench-history.csv` (tracked; rows for 2.8.0, 2.8.1, 2.10.0, 2.10.1, 2.11.0, 2.12.0, 2.12.1, 2.12.3, 2.13.0, 2.14.0). Rows taken on different days and loads are not comparable, so a release head-to-head rebuilds the prior tree and runs interleaved A/B |
 | Examples | `examples/*.cyr` | 2 binaries | `managed_queue`, `pubsub_tiers`; CI builds + runs both |
-| Soak | `tests/soak/soak_*.cyr` (4 files) | queue 500k ops, pubsub 2k topics, relay dedup+evict, heartbeat 100×20 + auto-evict | on-demand; all 4 clean under 6.7.24 at 2.13.5, natively and under `qemu-aarch64` |
-| **aarch64, cross-built** | every entry above via `cyrius build --aarch64 --no-deps <entry> build/<name>_aarch64 && qemu-aarch64 ./build/<name>_aarch64` | same counts (expanded 775 under qemu) | **CI since 2.12.2**: the four suites 25× each (five since 2.13.2), then fuzz and examples (`aarch64-qemu` job). Soaks and the benchmark binary by hand at most releases since 2.7.3 (last at 2.13.1 under 6.7.24). Loop the expanded suite 100× by hand after touching threads, hashmaps or timing: single green runs have hidden 1-in-100 timing defects three times (twice at 2.9.3, once at 2.13.1). Recipe in [`../guides/testing.md`](../guides/testing.md) |
+| Soak | `tests/soak/soak_*.cyr` (4 files) | queue 500k ops, pubsub 2k topics, relay dedup+evict, heartbeat 100×20 + auto-evict | on-demand; all 4 clean under 6.8.9 at 2.14.0, natively |
+| **aarch64, cross-built** | every entry above via `cyrius build --aarch64 --no-deps <entry> build/<name>_aarch64 && qemu-aarch64 ./build/<name>_aarch64` | same counts (expanded 846 under qemu) | **CI since 2.12.2**: the four suites 25× each (five since 2.13.2, six since 2.14.0), then fuzz and examples (`qemu-user` job). Soaks and the benchmark binary by hand at most releases since 2.7.3 (last at 2.13.1 under 6.7.24). Loop the expanded suite 100× by hand after touching threads, hashmaps or timing: single green runs have hidden 1-in-100 timing defects three times (twice at 2.9.3, once at 2.13.1). Recipe in [`../guides/testing.md`](../guides/testing.md) |
 
-## Distribution bundles (5 profiles)
+## Distribution bundles (6 profiles)
 
 | Bundle | Manifest section | Includes | Sidecar leaves |
 |---|---|---|---|
 | `dist/majra.cyr` | `[lib]` | core engine: error, counter, envelope, namespace, metrics, ratelimit, heartbeat, queue, pubsub, relay, barrier, ipc, transport, fleet, dag — 15 modules | 13 — `syscalls`, `str`, `result`, `freelist`, `sync`, `atomic`, `hashmap`, `fnptr`, `vec`, `chrono`, `string`, `fmt`, `thread` (14 at 2.9.3–2.13.0, with `alloc`, which `freelist` now includes itself; 27 through 2.9.2, when it mirrored `[deps].stdlib`) |
 | `dist/majra-signed.cyr` | `[lib.signed]` | core + `signed_envelope.cyr` | 15 — core's 13 + `ct`, `sigil` (17 through 2.9.2) |
 | `dist/majra-admin.cyr` | `[lib.admin]` | core + `admin.cyr` | 1 — `sandhi`, which brings the rest (`syscalls` too through 2.13.2, for its Windows names; 20 through 2.9.2) |
-| `dist/majra-backends.cyr` | `[lib.backends]` | everything — core + signed_envelope + admin + redis_backend + postgres_backend + ipc_encrypted + ws + patra_queue | 2 — `sandhi`, `patra` (`syscalls` too through 2.13.2; 20 through 2.9.2) |
+| `dist/majra-backends.cyr` | `[lib.backends]` | everything — core + signed_envelope + admin + redis_backend + postgres_backend + ipc_encrypted + ws + patra_queue | 3 — `sandhi`, `patra`, `sha1` (two until 2.14.0; `syscalls` too through 2.13.2; 20 through 2.9.2) |
 | `dist/majra-relay.cyr` | `[lib.relay]` | the relay alone (2.13.2): error, counter, envelope, namespace, metrics, relay — 6 modules | 12 — core's 13 without `fmt` |
+| `dist/majra-crew.cyr` | `[lib.crew]` | the crew alone (2.14.0), 1 module that no other bundle has | 7 — `thread`, `syscalls`, `atomic`, `fnptr`, `freelist`, `string`, `chrono` |
 
 `cyrius distlib [<profile>]` regenerates each; CI's distribution-freshness gate
 fails on stale diff. **Since cyrius 6.6.18 (2.9.3) a sidecar is the
@@ -185,6 +196,7 @@ and prints the same on each (2.13.2).
 | stiva | dag, heartbeat, ipc | core |
 | ifran | (per `docs/guides/migration-ifran.md`) | core |
 | secureyeoman | (per `docs/guides/migration-secureyeoman.md`) | signed |
+| nomi | crew — all six `majra_crew_*`, in place of its own copy, once it takes 2.14.0. tawami, kiran, pravash, raasta, kana and hada have threads of their own that could follow | crew |
 | kiran | relay — `relay_new`, `relay_node_id`, `relay_broadcast`, and `relay_free` once it takes 2.13.5 | relay |
 
 > agnosai drives the relay from a 100-worker `sandhi_server_run_pooled` pool and
@@ -199,6 +211,7 @@ and prints the same on each (2.13.2).
 
 | Tag | Date | Headline |
 |---|---|---|
+| 2.14.0 | 2027-01-02 | **A crew of threads for short jobs**, asked for by nomi: `majra_crew_*` in a bundle of its own. **riscv64** for every bundle, run in CI. cyrius 6.7.24 → 6.8.9. The sixth P(-1) pass, report `docs/audit/2027-01-02-audit.md`, 12 findings (3 medium, 9 low): a received message lost when memory was short, PostgreSQL dates counted from the last boot, `pg_init_workflow_tables` that could not fail, and some 80 blocks written to without a look. majra's own SHA-1, its map compaction and six raw system call numbers gave way to the standard library's. 1,979 assertions + 48 live. |
 | 2.13.5 | 2026-12-30 | **A relay can be given back**, asked for by kiran: `relay_free`, and `counter_free` under it. A thousand relays with one broadcast each had kept 6,000 freelist blocks and 1,048,000 bump bytes; now a relay is on the freelist entirely, its locks in its own blocks, and freeing it leaves nothing. A relay that runs out of memory answers 0 where it crashed or ended the process. Additive, and a patch by the maintainer's decision ([semver.md](semver.md)). 1,839 assertions + 47 live. |
 | 2.13.4 | 2026-12-29 | **`encrypted_ipc_close` no longer hangs while another thread is sending.** A sender whose peer stopped reading holds the send mutex, which close waited for before the shutdown that would have ended the write; the same for a first send to a peer that never says hello. Close shuts down first, gives a send in progress 250 ms, and guards the descriptor so that two threads may close at once. No API change. 1,813 assertions + 47 live. |
 | 2.13.3 | 2026-12-29 | **Windows for every bundle.** queue, barrier and dag park through three functions over a futex or `WaitOnAddress`; the Redis, PostgreSQL and WebSocket modules make every socket call through `lib/net.cyr` (raw Linux numbers before: they built for Windows and failed there); `ipc_bind` / `_accept` / `_connect` answer `MAJRA_ERR_IPC` where there are no Unix sockets. Found on the way: on Windows `shutdown` wakes no parked thread, so closing an encrypted connection would have hung. All five suites run under wine in CI and passed on a real Windows machine. A Redis or PostgreSQL connect no longer keeps 16 bytes. No API change. 1,797 assertions + 47 live. |
@@ -251,7 +264,8 @@ in the CHANGELOG.
 
 | Item | Status | Where to look |
 |---|---|---|
-| **Shared-memory IPC transport** | Pinned to 2.16.0, behind a benchmark gate: it ships only if the syscall per message is shown to be the bottleneck | roadmap § 2.16.0 |
+| **The backends suite on agnos** | Builds and stops at `sys_socketpair`; so the encrypted IPC, the clients and the admin endpoint have not run there | roadmap § 2.14.x |
+| **Shared-memory IPC transport** | Pinned to 2.17.0, behind a benchmark gate: it ships only if the syscall per message is shown to be the bottleneck | roadmap § 2.17.0 |
 
 ## Refresh procedure
 

@@ -26,9 +26,8 @@ fn counter_free(c) {
 
 # Make the 8 bytes at `m` an unlocked mutex, for one that lies inside another
 # block and is released with it: mutex_new takes its 8 bytes from the bump heap
-# for good. A mutex is one cell and 0 is unlocked, on every target.
-# ⚠ lib/sync.cyr has this as `_mutex_cell_init` since cyrius 6.7.22; the bundles
-# still build on 6.7.21, which does not.
+# for good. A mutex is one cell and 0 is unlocked, on every target. lib/sync.cyr
+# has this as `_mutex_cell_init`, a name private to it.
 fn _majra_mutex_init(m) {
     store64(m, 0);
     return 0;
@@ -86,52 +85,6 @@ fn map_evict(m, predicate_fn) {
         i = i + 1;
     }
     return evicted;
-}
-
-# Rebuild `m` in place when tombstones have eaten its empty slots. `empties` is
-# the count of state-0 slots the caller's sweep walk just saw. Returns 1 if it
-# rebuilt.
-#
-# ⚠ Only relay's dedup table needs this. `_map_find` stops at an empty slot, so
-# a table without any probes all `cap` slots on every miss, under the caller's
-# mutex. lib/hashmap.cyr counts the tombstones map_delete leaves and rebuilds
-# on a new-key insert, which keeps every other map clear of that; relay's
-# `_relay_dedup_drop_slot` tombstones its slot directly, and the stdlib never
-# counts those. (The ratelimit and heartbeat sweeps called this too until
-# 2.13.1, for consumers on a stdlib older than cyrius 6.6.20.)
-# Below cap/4 empties, copy the live pairs out, map_clear, and re-insert: the
-# live count already fit this capacity, so no grow and no bump allocation.
-# Key/value pointers are re-stored as-is.
-fn _majra_map_compact(m, empties) {
-    var cap = map_cap(m);
-    if (empties * 4 >= cap) { return 0; }
-    var live = map_size(m);
-    if (live == 0) {
-        map_clear(m);
-        return 1;
-    }
-    var scratch = fl_alloc(live * 16);
-    if (scratch == 0) { return 0; }
-    var entries = map_entries(m);
-    var n = 0;
-    var i = 0;
-    while (i < cap) {
-        var ep = entries + i * 24;
-        if (load64(ep + 16) == 1 && n < live) {
-            store64(scratch + n * 16, load64(ep));
-            store64(scratch + n * 16 + 8, load64(ep + 8));
-            n = n + 1;
-        }
-        i = i + 1;
-    }
-    map_clear(m);
-    i = 0;
-    while (i < n) {
-        _majra_map_set(m, load64(scratch + i * 16), load64(scratch + i * 16 + 8));
-        i = i + 1;
-    }
-    fl_free(scratch);
-    return 1;
 }
 
 # --- Releasable vectors (2.9.0) ---
@@ -195,16 +148,14 @@ fn _majra_map_set(m, key, value) {
 
 # Frees the slot array and the header. Keys and values are the caller's.
 fn _majra_map_free(m) {
-    if (m == 0) { return 0; }
-    fl_free(load64(m));
-    fl_free(m);
-    return 0;
+    return map_free_a(fl_allocator(), m);
 }
 
 # --- Parking on a word (2.13.3) ---
 #
-# What queue, barrier and dag block on: Linux's and macOS's futex, Windows's
-# WaitOnAddress. agnos has neither, so its waiters yield and look again.
+# What queue, barrier and dag block on: Linux's and macOS's futex, agnos's (since
+# its 1.58.0, which brought threads; on an older kernel a waiter yields and looks
+# again), Windows's WaitOnAddress.
 #
 # ⚠ `_majra_wait` compares the LOW 4 BYTES at `addr` with those of `seen`, as a
 # futex does on every target, and may return at any time, changed or not. The
@@ -242,7 +193,8 @@ fn _majra_park_ready() {
 # Sleep while the low 4 bytes at `addr` are still those of `seen`.
 fn _majra_wait(addr, seen) {
     #ifdef CYRIUS_TARGET_AGNOS
-    sys_sched_yield();
+    # -1: a kernel without futex#119.
+    if (sys_futex(addr, FUTEX_WAIT, seen & 4294967295, 0 - 1) == 0 - 1) { sys_sched_yield(); }
     #else
     #ifdef CYRIUS_TARGET_WIN
     if (_majra_park_ready() == 0) {
@@ -262,28 +214,28 @@ fn _majra_wait(addr, seen) {
 # Wake one thread parked at `addr`, if any is.
 fn _majra_wake_one(addr) {
     #ifdef CYRIUS_TARGET_AGNOS
-    return 0;
+    sys_futex(addr, FUTEX_WAKE, 1, 0);
     #else
     #ifdef CYRIUS_TARGET_WIN
     if (_majra_park_ready() == 1) { callptr(_majra_wake_one_p, addr); }
     #else
     syscall(SYS_FUTEX, addr, FUTEX_WAKE, 1, 0, 0, 0);
     #endif
-    return 0;
     #endif
+    return 0;
 }
 
 # Wake every thread parked at `addr`. ⚠ The count is INT_MAX, never a small one:
 # how many are parked is not bounded (see _cbarrier_wake_all).
 fn _majra_wake_all(addr) {
     #ifdef CYRIUS_TARGET_AGNOS
-    return 0;
+    sys_futex(addr, FUTEX_WAKE, 0x7fffffff, 0);
     #else
     #ifdef CYRIUS_TARGET_WIN
     if (_majra_park_ready() == 1) { callptr(_majra_wake_all_p, addr); }
     #else
     syscall(SYS_FUTEX, addr, FUTEX_WAKE, 0x7fffffff, 0, 0, 0);
     #endif
-    return 0;
     #endif
+    return 0;
 }

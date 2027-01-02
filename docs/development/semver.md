@@ -128,6 +128,18 @@ Wire breaks taken under this exception:
 | 2.9.0 | Encrypted IPC: a 32-byte session hello per connection, and the AES key is HKDF-derived from the PSK plus both salts | Frames captured on one connection replayed into any later connection under the same PSK |
 | 2.9.0 | Signed envelopes: the signing input is prefixed with `majra/signed-envelope/v1` | A majra envelope signature could be confused with another Ed25519 message signed under the same key |
 
+### What 2.14.0 answers that it did not
+
+No name, parameter or layout changed, but some calls give an answer where they crashed or said nothing.
+
+- **Out of memory is an answer**: 0 from a call that gives a pointer, -1 or `Err` from the others. Six calls that gave
+  0 or 1 can give -1 for it: `barrier_create`, `cbarrier_create`, `hb_register`, `chb_register`, `fleet_register_node` and
+  `conn_pool_with_circuit_breaker`. A caller that asks `== 1` or `!= 0` for "created" reads it as it should; one that
+  takes any answer but 0 for success has to look. `cbarrier_arrive_and_wait` can give `MAJRA_ERR_CAPACITY`.
+- **`pg_init_workflow_tables` gives -1** when the server refused one of its statements. It gave 0.
+- **`created_at` and `updated_at`** of a saved workflow definition are milliseconds since 1970. They counted from the
+  machine's last boot, which no reader could use.
+
 ## Deprecations
 
 Deprecated names keep compiling, with unchanged values and behaviour, for the
@@ -148,10 +160,11 @@ under Documented exceptions above:
 | Module | Stable since |
 |--------|-------------|
 | error, counter, envelope, namespace | 2.0.0 (`counter_free` since 2.13.5; error codes `MAJRA_ERR_*` since 2.8.0; bare `ERR_*` deprecated — see Deprecations; `namespace_str_free` since 2.13.0, and the namespace builders return owned copies) |
+| crew | 2.14.0 (`majra_crew_*` and `MAJRA_CREW_MAX`; in `dist/majra-crew.cyr` alone) |
 | metrics, ratelimit, heartbeat | 2.0.0 (the four wider metrics hooks pass all their arguments since 2.12.0; `_metrics_arg3` / `_metrics_arg4` deprecated — see Deprecations) |
 | queue, pubsub, relay, barrier | 2.0.0 (`relay_free` since 2.13.5) |
 | ipc, transport, fleet, dag | 2.0.0 |
-| redis_backend, postgres_backend, ws | 2.0.0 (`ws_send_text` / `ws_recv_frame` renamed `majra_ws_*` at 2.8.0 — see Documented exceptions; `pg_connect_tls`, `pg_conn_is_tls`, `PG_SCRAM_MAX_ITERATIONS`, `PG_TLS_HANDSHAKE_NS` since 2.13.0) |
+| redis_backend, postgres_backend, ws | 2.0.0 (`ws_send_text` / `ws_recv_frame` renamed `majra_ws_*` at 2.8.0 — see Documented exceptions; `pg_connect_tls`, `pg_conn_is_tls`, `PG_SCRAM_MAX_ITERATIONS`, `PG_TLS_HANDSHAKE_NS` since 2.13.0; `pg_row_free` since 2.14.0) |
 | ipc_encrypted wire format | 2.0.0 framing; **session handshake at 2.9.0** — see Security fixes that require a wire change |
 | signed_envelope signing input | 2.4.0; **domain prefix at 2.9.0** — same exception |
 | ipc_encrypted (AES-256-GCM via sigil; framing, nonce/role separation, rekey) | 2.0.0 framing; role argument 2.6.9 — see Documented exceptions |

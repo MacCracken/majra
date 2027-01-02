@@ -38,7 +38,8 @@ var SIGNED_ENV_PK_LEN = 32;
 #   [4] payload_len    [payload bytes (payload is treated as a Str)]
 #
 # Returns a buffer pointer; length returned via ret2/rethi. Returns 0 (length
-# 0) when a field's length cannot be encoded — see the length guard below.
+# 0) when a field's length cannot be encoded — see the length guard below — or
+# there is no memory for the buffer.
 # Canonical = deterministic: same envelope → same bytes.
 # Verify's fourth result (2.9.0): the signature checks out but nothing anchored
 # it to a known key. Deliberately NON-ZERO so an unchanged `== 0` caller fails
@@ -89,6 +90,7 @@ fn _envelope_canonicalize(e) {
     var hdr = SIGNED_ENV_DOMAIN_LEN + 8 + 8 + 8 + 8 + 4 + 4 + 4;
     var total = hdr + from_len + to_len + pay_len;
     var buf = fl_alloc(total);
+    if (buf == 0) { ret2(0, 0); }
 
     memcpy(buf, SIGNED_ENV_DOMAIN, SIGNED_ENV_DOMAIN_LEN);
     store64(buf + SIGNED_ENV_DOMAIN_LEN, envelope_id_hi(e));
@@ -136,7 +138,8 @@ fn _envelope_canonicalize(e) {
 #   pk_ptr: raw 32-byte Ed25519 public key that corresponds to sk
 #
 # Returns 0 (no envelope) when e, sk_ptr or pk_ptr is 0, when pk_ptr differs
-# from sk[32..64], or when a field length cannot be canonicalised.
+# from sk[32..64], when a field length cannot be canonicalised, or when no memory
+# is left.
 #
 # ⚠ The pk check exists because sigil hashes sk[32..64], not pk_ptr, into the
 # signature: a mismatched pk used to yield a non-zero handle that never
@@ -152,8 +155,7 @@ fn signed_envelope_new(e, sk_ptr, pk_ptr) {
     }
     ed25519_init();
 
-    var canon = _envelope_canonicalize(e);
-    var canon_len = rethi();
+    var canon, canon_len = _envelope_canonicalize(e);
     if (canon == 0) { return 0; }
 
     var sig = fl_alloc(SIGNED_ENV_SIG_LEN);
@@ -172,9 +174,14 @@ fn signed_envelope_new(e, sk_ptr, pk_ptr) {
     }
 
     var pk_copy = fl_alloc(SIGNED_ENV_PK_LEN);
-    memcpy(pk_copy, pk_ptr, SIGNED_ENV_PK_LEN);
-
     var se = fl_alloc(40);
+    if (pk_copy == 0 || se == 0) {
+        fl_free(se);
+        fl_free(pk_copy);
+        fl_free(sig);
+        return 0;
+    }
+    memcpy(pk_copy, pk_ptr, SIGNED_ENV_PK_LEN);
     store64(se, e);
     store64(se + 8, sig);
     store64(se + 16, pk_copy);
@@ -187,7 +194,7 @@ fn signed_envelope_new(e, sk_ptr, pk_ptr) {
 # canonical encoding of the inner envelope and the stored public key.
 # Returns non-zero on any failure: 1 malformed handle, 2 pk mismatch
 # (expected_pk != 0), 3 bad signature / mismatched content / a field length
-# that cannot be canonicalised — and, since 2.9.0, 4
+# that cannot be canonicalised, or no memory to do it in — and, since 2.9.0, 4
 # (SIGNED_ENV_SELF_CONSISTENT) when the signature is valid but no expected_pk
 # was given, which proves self-consistency and NOT authenticity.
 #
@@ -215,8 +222,7 @@ fn signed_envelope_verify(se, expected_pk) {
         }
     }
 
-    var canon = _envelope_canonicalize(e);
-    var canon_len = rethi();
+    var canon, canon_len = _envelope_canonicalize(e);
     if (canon == 0) { return 3; }
     var ok = ed25519_verify(signer_pk, canon, canon_len, sig);
     # This is the UNTRUSTED path — a peer that feeds verify failures could

@@ -254,7 +254,7 @@ fn test_pg_workflow_storage() {
     var conn = pg_connect("127.0.0.1", 5432, "postgres", "majra", "majra");
 
     # Initialize workflow tables
-    pg_init_workflow_tables(conn);
+    assert_eq(pg_init_workflow_tables(conn), 0, "pg wf tables are there");
 
     # Save a workflow definition
     pg_save_workflow_def(conn, "wf-live-1", "live test workflow", "[]");
@@ -264,6 +264,7 @@ fn test_pg_workflow_storage() {
     assert(row != 0, "pg wf def exists");
     assert(streq(vec_get(row, 0), "wf-live-1") == 1, "pg wf id");
     assert(streq(vec_get(row, 1), "live test workflow") == 1, "pg wf name");
+    pg_row_free(row);
 
     # Get nonexistent
     var miss = pg_get_workflow_def(conn, "nonexistent");
@@ -273,6 +274,7 @@ fn test_pg_workflow_storage() {
     pg_save_workflow_def(conn, "wf-live-1", "updated name", "[{\"id\":\"s1\"}]");
     row = pg_get_workflow_def(conn, "wf-live-1");
     assert(streq(vec_get(row, 1), "updated name") == 1, "pg wf updated name");
+    pg_row_free(row);
 
     # Delete
     pg_delete_workflow_def(conn, "wf-live-1");

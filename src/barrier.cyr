@@ -16,10 +16,13 @@ enum BarrierResultKind {
 #   offset 16: expected (i64)
 #
 # Every arrive / force (both barrier kinds) returns a fresh block; release it
-# with barrier_result_free (2.11.0; fl_free was the only way before).
+# with barrier_result_free (2.11.0; fl_free was the only way before). 0 when no
+# memory is left, for the block or to note who arrived: arrive again later, an
+# arrival that was noted is not counted twice.
 
 fn _barrier_result(kind, arrived, expected) {
     var r = fl_alloc(24);
+    if (r == 0) { return 0; }
     store64(r, kind);
     store64(r + 8, arrived);
     store64(r + 16, expected);
@@ -71,10 +74,10 @@ fn _set_contains(v, s) {
     return 0;
 }
 
+# Returns 0, or -1 when no memory is left.
 fn _set_add(v, s) {
-    if (_set_contains(v, s) == 0) {
-        _majra_vec_push(v, s);
-    }
+    if (_set_contains(v, s) == 1) { return 0; }
+    return _majra_vec_push(v, s);
 }
 
 fn _set_remove(v, s) {
@@ -129,24 +132,45 @@ fn _set_is_superset(arrived, expected) {
 # corrupt each other's membership, and silently modified the caller's own vec.
 # 2.6.9 fixed exactly this in _cbarrier_state_new and left the non-concurrent
 # twin alone.
+#
+# Returns 0 when no memory is left.
 fn _barrier_state_new(participants_vec, name) {
     var nl = strlen(name);
     var bs = fl_alloc(32 + nl + 1);
+    if (bs == 0) { return 0; }
     memcpy(bs + 32, name, nl);
     store8(bs + 32 + nl, 0);
-    var owned = _majra_vec_new();
-    var pi = 0;
-    var pn = 0;
-    if (participants_vec != 0) { pn = vec_len(participants_vec); }
-    while (pi < pn) {
-        _set_add(owned, vec_get(participants_vec, pi));
-        pi = pi + 1;
+    var owned = _set_copy(participants_vec);
+    var arrived = _majra_vec_new();
+    if (owned == 0 || arrived == 0) {
+        _majra_vec_free(owned);
+        _majra_vec_free(arrived);
+        fl_free(bs);
+        return 0;
     }
     store64(bs, owned);
-    store64(bs + 8, _majra_vec_new());
+    store64(bs + 8, arrived);
     store64(bs + 16, 0);
     store64(bs + 24, bs + 32);
     return bs;
+}
+
+# A set of the strings in `participants` (0 is none of them), as a new vec of its
+# own; 0 when no memory is left.
+fn _set_copy(participants) {
+    var v = _majra_vec_new();
+    if (v == 0) { return 0; }
+    var n = 0;
+    if (participants != 0) { n = vec_len(participants); }
+    var i = 0;
+    while (i < n) {
+        if (_set_add(v, vec_get(participants, i)) != 0) {
+            _majra_vec_free(v);
+            return 0;
+        }
+        i = i + 1;
+    }
+    return v;
 }
 
 # Frees a non-concurrent state's vecs and block (its name lives in the block).
@@ -170,16 +194,20 @@ fn _check_barrier(bs) {
 # BarrierSet struct (8 bytes):
 #   offset 0: barriers (i64) — hashmap: name_str -> BarrierState ptr
 
+# Returns 0 when no memory is left.
 fn barrier_set_new() {
     var bs = fl_alloc(8);
+    if (bs == 0) { return 0; }
     store64(bs, map_new());
     return bs;
 }
 
-# Create a barrier. participants is a vec of name strings.
+# Create a barrier. participants is a vec of name strings. Returns 1, or 0 when
+# it took the place of one with that name, or -1 when no memory is left.
 fn barrier_create(bs, name, participants) {
     var barriers = load64(bs);
     var st = _barrier_state_new(participants, name);
+    if (st == 0) { return 0 - 1; }
     var prev = map_get(barriers, name);
     # An overwrite re-points the slot's key at the new state's copy, so the
     # old state (and the name inside it) can go: nothing else can reach a
@@ -197,7 +225,7 @@ fn barrier_arrive(bs, name, participant) {
     if (state == 0) {
         return _barrier_result(BARRIER_UNKNOWN, 0, 0);
     }
-    _set_add(load64(state + 8), participant);
+    if (_set_add(load64(state + 8), participant) != 0) { return 0; }
     return _check_barrier(state);
 }
 
@@ -253,18 +281,19 @@ fn barrier_set_is_empty(bs) {
 fn _cbarrier_state_new(participants, name) {
     var nl = strlen(name);
     var cbs = fl_alloc(48 + nl + 1);
+    if (cbs == 0) { return 0; }
     memcpy(cbs + 48, name, nl);
     store8(cbs + 48 + nl, 0);
-    var owned = _majra_vec_new();
-    var i = 0;
-    var n = 0;
-    if (participants != 0) { n = vec_len(participants); }
-    while (i < n) {
-        _set_add(owned, vec_get(participants, i));
-        i = i + 1;
+    var owned = _set_copy(participants);
+    var arrived = _majra_vec_new();
+    if (owned == 0 || arrived == 0) {
+        _majra_vec_free(owned);
+        _majra_vec_free(arrived);
+        fl_free(cbs);
+        return 0;
     }
     store64(cbs, owned);
-    store64(cbs + 8, _majra_vec_new());
+    store64(cbs + 8, arrived);
     store64(cbs + 16, 0);
     store64(cbs + 24, 0);
     store64(cbs + 32, 0);
@@ -314,16 +343,20 @@ fn _cbarrier_cancel(state) {
 #   offset 0: barriers (i64) — hashmap
 #   offset 8: mutex (i64)
 
+# Returns 0 when no memory is left.
 fn cbarrier_set_new() {
     var cbs = fl_alloc(16);
+    if (cbs == 0) { return 0; }
     store64(cbs, map_new());
     store64(cbs + 8, mutex_new());
     return cbs;
 }
 
+# As barrier_create: 1, 0 when it took the place of one, -1 without memory.
 fn cbarrier_create(cbs, name, participants) {
     var mtx = load64(cbs + 8);
     var st = _cbarrier_state_new(participants, name);
+    if (st == 0) { return 0 - 1; }
     mutex_lock(mtx);
     var barriers = load64(cbs);
     var prev = map_get(barriers, name);
@@ -343,7 +376,10 @@ fn cbarrier_arrive(cbs, name, participant) {
         mutex_unlock(mtx);
         return _barrier_result(BARRIER_UNKNOWN, 0, 0);
     }
-    _set_add(load64(state + 8), participant);
+    if (_set_add(load64(state + 8), participant) != 0) {
+        mutex_unlock(mtx);
+        return 0;
+    }
 
     if (_cbarrier_check_release(state) == 1) {
         mutex_unlock(mtx);
@@ -355,7 +391,6 @@ fn cbarrier_arrive(cbs, name, participant) {
     return _barrier_result(BARRIER_WAITING, arrived, expected);
 }
 
-# Globals for arrive_and_wait — avoids local clobbering across function calls
 # _cbarrier_do_arrive writes its two results into a CALLER-PROVIDED buffer:
 #   out[0..7]  = state ptr
 #   out[8..15] = result code
@@ -388,7 +423,11 @@ fn _cbarrier_do_arrive(cbs_ptr, name, participant, out) {
         store64(out + 8, MAJRA_ERR_BARRIER);
         return 0;
     }
-    _set_add(load64(state + 8), participant);
+    if (_set_add(load64(state + 8), participant) != 0) {
+        store64(out, 0);
+        store64(out + 8, MAJRA_ERR_CAPACITY);
+        return 0;
+    }
     if (_cbarrier_check_release(state) == 1) {
         store64(out, 0);
         store64(out + 8, 0);
@@ -399,7 +438,9 @@ fn _cbarrier_do_arrive(cbs_ptr, name, participant, out) {
     return 0;
 }
 
-# Blocking arrive — waits until the barrier releases.
+# Blocking arrive — waits until the barrier releases. Returns 0 then,
+# MAJRA_ERR_BARRIER when there is no such barrier or it was re-created or completed
+# meanwhile, or MAJRA_ERR_CAPACITY when no memory is left to note the arrival.
 fn cbarrier_arrive_and_wait(cbs, name, participant) {
     var mtx = load64(cbs + 8);
     var res[16];

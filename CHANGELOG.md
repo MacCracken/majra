@@ -5,6 +5,112 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.14.0] - 2027-01-02
+
+**A crew of threads for short jobs, riscv64 for every bundle, and a call that runs out of memory answers
+instead of crashing.** Built with cyrius 6.8.9, which every bundle but the new one needs.
+**1,979 assertions** (core 205 · expanded 849 · backends 657 · patra-queue 113 · relay bundle 111 · crew 44),
+plus 48 live.
+
+### Added
+
+- **`majra_crew_new`, `_many`, `_up`, `_do`, `_down` and `_drop`** (`src/crew.cyr`): several threads that
+  share one short job after another, as within the frame of a game. Asked for by nomi, whose copy it
+  replaces; the code is tawami's, in use since its 0.2.0.
+  - **What it is for.** A job is a function and a number of tasks that have nothing to do with each other.
+    An empty job takes 0.18 µs with two threads and 0.49 µs with eight. A parallel DAG step pays about 50 µs
+    for its thread.
+  - **Its own bundle.** `dist/majra-crew.cyr` has the crew and nothing else, and no other bundle has it. So
+    a program can take it beside any of the five others.
+  - **New against nomi's copy.** A task may hand a job to its own crew, and two threads may use one crew at
+    once: who comes second does its job alone. Before, that was a deadlock. A job of more than 65,535
+    tasks goes in several rounds, where the caller did all of it alone. And it runs on riscv64.
+- **riscv64 Linux.** Every bundle builds for it (`cyrius build --riscv64`), and CI runs the suites, the fuzz
+  harnesses and the examples under `qemu-riscv64`. Until now only the relay bundle built: `src/ipc.cyr` knew
+  the number of `sendto` for two processors.
+- **`pg_row_free(row)`** releases the row that `pg_get_workflow_def` returns.
+
+### Fixed
+
+- **[medium] A received message could be lost when memory was short.** `relay_receive` recorded the message,
+  handed it to the subscribers, and then answered 0, *skipped*, when the block for its answer was refused.
+  That block comes first now: nothing is recorded, and the same message is accepted when it comes again.
+- **[medium] PostgreSQL dates counted from the last boot.** `pg_save_workflow_def` wrote `created_at` and
+  `updated_at` from the monotonic clock, so two rows could not be compared. They are milliseconds since 1970.
+  Rows that are there keep what they have. `created_ns` in a `patra_queue` file had the same fault.
+- **[medium] `pg_init_workflow_tables` said nothing when the server refused a table.** It answers -1 now. It
+  was 0 whatever happened.
+- **[low] `pg_get_workflow_def` kept the result around its row for good**, with each call.
+- **[low] Out of memory was a crash in some 80 places.** Each call that makes something, in the core, the
+  signed envelopes, the encrypted IPC, the Redis, PostgreSQL and WebSocket clients and the admin endpoint,
+  answers 0 (or -1, or `Err`) and keeps nothing.
+  - A rate limiter refuses a new key that it cannot remember, and counts it as rejected.
+  - A heartbeat sweep that cannot report a transition leaves the node as it was, and the next sweep has it.
+  - `workflow_execute` is `RUN_FAILED`, and never says that it completed with a step left out.
+  - `barrier_create`, `cbarrier_create`, `hb_register`, `chb_register`, `fleet_register_node` and
+    `conn_pool_with_circuit_breaker` answer -1.
+  - What is left is the standard library's own: a `map` or `vec` on the bump heap that cannot grow ends
+    the process with a message.
+- **[low] `patra_queue_new` went on when patra could not be initialised.** It answers 0.
+- **[low] A key was left behind.** `encrypted_ipc_new` had copied the pre-shared key before it asked for random
+  bytes, and gave the block back as it was when there were none.
+- **[low] A job that changes its key on the way to another node lost the old one**, 40 bytes.
+
+### Changed
+
+- **cyrius 6.7.24 → 6.8.9.** The snapshot has 131 files where it had 124. sigil 3.16.5, patra 1.17.10, sandhi
+  1.15.0, sakshi 2.7.5.
+- **Every function that ended without a `return` has one.** Since cyrius 6.8.7 such a function answers 0, where
+  it used to hand on whatever had been worked out last. 46 of majra's did that. The metrics helpers, `step_add_dep` and
+  the like answer what they answered before.
+- **On agnos a waiting thread sleeps.** queue, barrier and dag park on its futex, which the kernel has since
+  1.58.0. They asked again and again before, and still do on an older kernel.
+- **What the standard library has now is no longer majra's own.** Gone: a SHA-1, a compaction for the relay's
+  table of senders, six raw system call numbers, and a lock that was made on first use. The password's
+  derived keys are `secret var`s, which the compiler clears on every way out.
+- **The two heartbeat trackers share one sweep and one list**, where each had a copy.
+- **A DAG tier takes one block for its jobs**, where it took one for each step and two more.
+
+### Tests
+
+- **`tests/test_crew.tcyr`, new, 44 assertions**, on the shipped bundle: 3,200 jobs by crews of 1 to 64 threads
+  with every task done once, 2,000 jobs that each read what the one before wrote, jobs within tasks, two
+  threads with one crew, and a crew refused each of its blocks in turn.
+- **`tests/test_core.tcyr`: 778 → 849.** 40 calls refused each of their blocks in turn: 0, and nothing kept.
+- **`tests/test_backends.tcyr`: 632 → 657.** The PostgreSQL repairs above, and no memory in the crypto, the
+  clients and the admin endpoint.
+- **21 mutants**, one for each repair that a test can reach, all found.
+- **The rate limiter's contention test is a ledger now**: what eight threads were granted and what is left is the
+  burst and what came in, to the thousandth of a token. It asked for half of a second's tokens before, which a
+  busy machine missed with a limiter that was right, and a limiter with the defect of 2.8.0 passed 3 times
+  in 4. Now it fails each time.
+- **CI builds every suite three other ways**: with freed blocks held back (`CYRIUS_POISON=1`), with checked
+  subscripts, and optimized. All were clean at the first run but for 19 rows that wait for a freed block's
+  address to come back, which now say so.
+
+### Performance
+
+Medians of 50 interleaved runs, in ns.
+
+- **Against 2.13.5 on cyrius 6.7.24**, its own compiler, all 20 benchmarks are faster, 15 of them by more than
+  10 %: `pubsub_1sub_publish` 230 → 113, `direct_channel_send` 62 → 18, `mq_lifecycle` 1,092 → 830,
+  `fleet_stats_100` 1,419 → 960. The compiler and the standard library did that.
+- **Against the same source on 6.8.9** 18 are within 8 %, `circuit_state` is 11 % faster and `pubsub_1sub_publish`
+  14 % slower (99 → 113). No line on its path changed. The old source slows down as well when its program
+  calls `chan_free` somewhere else (88 → 95 on a longer loop, where the new one takes 99), and in an
+  optimized build the two are within 3 %. It is where the code comes to lie.
+
+### Verified
+
+- **Under `qemu-aarch64` and `qemu-riscv64` 11.2.0**: every suite 8 times, the two small bundles 5 times, all clean.
+- **Under wine 11.23**: every suite, fuzz harness and example, the suites 3 times. Not run on a real Windows
+  machine, nor on a real aarch64 or riscv64 one.
+- **On agnos for the first time**, by hand: 1.59.2 in QEMU with four processors. Core, expanded, relay and crew
+  suites are clean. The patra-queue suite is right about every file and misses three time limits, as a write
+  takes 33 ms there. The backends suite has not been made to run there.
+- **The four soaks**, natively.
+- **A program from each bundle alone** builds with no message for x86_64, aarch64, riscv64, Windows and agnos.
+
 ## [2.13.5] - 2026-12-30
 
 **A relay can be given back.** Two new functions, `relay_free` and `counter_free`. They come in a patch

@@ -67,6 +67,7 @@ fn _pg_write_be32(buf, offset, val) {
     store8(buf + offset + 1, (val >> 16) & 0xFF);
     store8(buf + offset + 2, (val >> 8) & 0xFF);
     store8(buf + offset + 3, val & 0xFF);
+    return 0;
 }
 
 fn _pg_read_be32(buf, offset) {
@@ -162,29 +163,14 @@ fn _pg_send_full(conn, buf, len) {
 # then arena_free gives back its chunks but not its header. Instead a closed
 # connection's arena is reset and kept here, and the next pg_connect_tls takes
 # it: memory is bounded by the most TLS connections ever open at once.
-var _pg_tls_pool = 0;        # _majra_vec of reset arenas
-var _pg_tls_pool_mtx = 0;
-
-fn _pg_tls_pool_lock() {
-    if (_pg_tls_pool_mtx == 0) {
-        var m = mutex_new();
-        # The loser of a first-use race drops its 8-byte cell; both use one lock.
-        atomic_cas(&_pg_tls_pool_mtx, 0, m);
-    }
-    mutex_lock(_pg_tls_pool_mtx);
-    if (_pg_tls_pool == 0) { _pg_tls_pool = _majra_vec_new(); }
-    return 0;
-}
+var _pg_tls_pool = 0;        # _majra_vec of reset arenas, made when the first comes back
+var _pg_tls_pool_mtx = 0;    # the mutex cell itself: 0 is unlocked
 
 fn _pg_tls_arena_take() {
-    _pg_tls_pool_lock();
     var a = 0;
-    var n = vec_len(_pg_tls_pool);
-    if (n > 0) {
-        a = vec_get(_pg_tls_pool, n - 1);
-        vec_truncate(_pg_tls_pool, n - 1);
-    }
-    mutex_unlock(_pg_tls_pool_mtx);
+    mutex_lock(&_pg_tls_pool_mtx);
+    if (_pg_tls_pool != 0) { a = vec_pop(_pg_tls_pool); }
+    mutex_unlock(&_pg_tls_pool_mtx);
     # Growable: a long certificate chain or a large CA file outgrows any fixed
     # guess, and reset keeps the chunks, so it settles at its high-water mark.
     if (a == 0) { a = arena_allocator_growable(262144); }
@@ -194,9 +180,11 @@ fn _pg_tls_arena_take() {
 fn _pg_tls_arena_give(a) {
     if (a == 0) { return 0; }
     reset_via(a);
-    _pg_tls_pool_lock();
+    mutex_lock(&_pg_tls_pool_mtx);
+    if (_pg_tls_pool == 0) { _pg_tls_pool = _majra_vec_new(); }
+    # With no memory to note it the arena is lost to the pool, not to a caller.
     _majra_vec_push(_pg_tls_pool, a);
-    mutex_unlock(_pg_tls_pool_mtx);
+    mutex_unlock(&_pg_tls_pool_mtx);
     return 0;
 }
 
@@ -562,7 +550,7 @@ fn _pg_scram_hi(pw, pwlen, salt, saltlen, iters, out) {
     if (first == 0) { return 0 - 1; }
     memcpy(first, salt, saltlen);
     _pg_write_be32(first, saltlen, 1);
-    var u[32];
+    secret var u[32];
     hmac_sha256(pw, pwlen, first, saltlen + 4, &u);
     fl_free(first);
     memcpy(out, &u, 32);
@@ -577,20 +565,19 @@ fn _pg_scram_hi(pw, pwlen, salt, saltlen, iters, out) {
         }
         i = i + 1;
     }
-    memset(&u, 0, 32);
     return 0;
 }
 
 # The client's proof and the server signature to expect, for one exchange
 # whose AuthMessage is `auth` (RFC 5802 §3). Writes 32 bytes to each of
 # `proof` and `server_sig`. Returns 0, or -1 when out of memory. Every
-# password-derived key is zeroed before return.
+# password-derived key is a `secret var`: zero again on each way out.
 fn _pg_scram_compute(pw, pwlen, salt, saltlen, iters, auth, authlen, proof, server_sig) {
-    var salted[32];
-    var ckey[32];
-    var stored[32];
-    var csig[32];
-    var skey[32];
+    secret var salted[32];
+    secret var ckey[32];
+    secret var stored[32];
+    secret var csig[32];
+    secret var skey[32];
     if (_pg_scram_hi(pw, pwlen, salt, saltlen, iters, &salted) < 0) { return 0 - 1; }
     hmac_sha256(&salted, 32, "Client Key", 10, &ckey);
     sha256(&ckey, 32, &stored);
@@ -602,11 +589,6 @@ fn _pg_scram_compute(pw, pwlen, salt, saltlen, iters, auth, authlen, proof, serv
     }
     hmac_sha256(&salted, 32, "Server Key", 10, &skey);
     hmac_sha256(&skey, 32, auth, authlen, server_sig);
-    memset(&salted, 0, 32);
-    memset(&ckey, 0, 32);
-    memset(&stored, 0, 32);
-    memset(&csig, 0, 32);
-    memset(&skey, 0, 32);
     return 0;
 }
 
@@ -705,9 +687,9 @@ fn _pg_scram_check_final(m, n, server_sig) {
 
 # Build the client-final-message for a parsed server-first `sf` (the raw
 # message `sfm`, `sfn` bytes) and client-first-bare `cfb`. Returns an
-# fl_alloc'd buffer (its length via rethi) and writes the server signature to
-# expect into `server_sig`; 0 on failure. The buffer holds the proof: zero it
-# before freeing.
+# fl_alloc'd buffer and its length, and writes the server signature to expect
+# into `server_sig`; 0 on failure. The buffer holds the proof: zero it before
+# freeing.
 fn _pg_scram_final(password, cfb, cfblen, sfm, sfn, sf, server_sig) {
     var nonce = load64(sf);
     var nlen = load64(sf + 8);
@@ -723,12 +705,11 @@ fn _pg_scram_final(password, cfb, cfblen, sfm, sfn, sf, server_sig) {
     var w = auth + cfblen + 1 + sfn + 1;
     memcpy(w, "c=biws,r=", 9);
     memcpy(w + 9, nonce, nlen);
-    var proof[32];
+    secret var proof[32];
     var rc = _pg_scram_compute(password, strlen(password), load64(sf + 16), load64(sf + 24),
       load64(sf + 32), auth, authlen, &proof, server_sig);
     if (rc < 0) { fl_free(auth); ret2(0, 0); }
     var p64 = majra_base64_encode(&proof, 32);
-    memset(&proof, 0, 32);
     if (p64 == 0) { fl_free(auth); ret2(0, 0); }
     var flen = wlen + 3 + 44;
     var out = fl_alloc(flen + 1);
@@ -788,7 +769,7 @@ fn _pg_authenticate(conn, password) {
     var scram = 0;          # 0 none, 1 sent client-first, 2 sent client-final, 3 verified
     var cf1 = 0;            # client-first-message, fl_alloc'd; the bare part is cf1 + 3
     var cfblen = 0;
-    var ssig[32];
+    secret var ssig[32];
     var rounds = 0;
     var result = 0 - 1;
     var done = 0;
@@ -845,8 +826,7 @@ fn _pg_authenticate(conn, password) {
                 var sf = _pg_scram_parse_first(d + 4, n - 4, cf1 + 8, 24);
                 if (sf == 0) { done = 1; }
                 else {
-                    var cf = _pg_scram_final(password, cf1 + 3, cfblen, d + 4, n - 4, sf, &ssig);
-                    var cflen = rethi();
+                    var cf, cflen = _pg_scram_final(password, cf1 + 3, cfblen, d + 4, n - 4, sf, &ssig);
                     _pg_scram_first_free(sf);
                     if (cf == 0) { done = 1; }
                     else {
@@ -866,8 +846,7 @@ fn _pg_authenticate(conn, password) {
             _pg_msg_free(msg);
         }
     }
-    if (cf1 != 0) { fl_free(cf1); }
-    memset(&ssig, 0, 32);
+    fl_free(cf1);
     return result;
 }
 
@@ -1005,7 +984,8 @@ fn pg_close(conn) {
 }
 
 # Parse a DataRow body into a vec of fl_alloc'd C strings (0 for NULL).
-# Returns 0 if the row is malformed — validated before anything is allocated.
+# Returns 0 if the row is malformed — validated before anything is allocated — or
+# no memory is left for all of it.
 fn _pg_parse_row(data, data_len) {
     # Every offset below is derived from the wire, so each one is bounded
     # against the message body the server actually sent.
@@ -1027,29 +1007,24 @@ fn _pg_parse_row(data, data_len) {
         ci = ci + 1;
     }
     var row = _majra_vec_new();
+    if (row == 0) { return 0; }
     pos = 2;
     ci = 0;
     while (ci < col_count) {
         var cl = _pg_read_i32(data, pos);
         pos = pos + 4;
-        if (cl < 0) {
-            _majra_vec_push(row, 0);
-        } else {
-            var val = fl_alloc(cl + 1);
-            if (val == 0) {
-                var fi = 0;
-                while (fi < vec_len(row)) {
-                    var old = vec_get(row, fi);
-                    if (old != 0) { fl_free(old); }
-                    fi = fi + 1;
-                }
-                _majra_vec_free(row);   # 2.10.1: the cells were freed, the row was not
-                return 0;
-            }
+        var val = 0;                    # SQL NULL
+        if (cl >= 0) {
+            val = fl_alloc(cl + 1);
+            if (val == 0) { pg_row_free(row); return 0; }
             memcpy(val, data + pos, cl);
             store8(val + cl, 0);
-            _majra_vec_push(row, val);
             pos = pos + cl;
+        }
+        if (_majra_vec_push(row, val) != 0) {
+            fl_free(val);
+            pg_row_free(row);
+            return 0;
         }
         ci = ci + 1;
     }
@@ -1069,7 +1044,10 @@ fn _pg_parse_row(data, data_len) {
 # sync point, and it drains to it.
 fn _pg_query_st(conn, sql, collect) {
     var rows = 0;
-    if (collect == 1) { rows = _majra_vec_new(); }
+    if (collect == 1) {
+        rows = _majra_vec_new();
+        if (rows == 0) { ret2(0, -1); }
+    }
     if (conn == 0 || sql == 0) { ret2(rows, -1); }
     if (load64(conn) < 0) { ret2(rows, -1); }
     var sr = _pg_send_query(conn, sql);
@@ -1102,7 +1080,13 @@ fn _pg_query_st(conn, sql, collect) {
                     _pg_poison(conn);
                     ret2(rows, -1);
                 }
-                _majra_vec_push(rows, row);
+                # A result that lacks a row must not look whole.
+                if (_majra_vec_push(rows, row) != 0) {
+                    pg_row_free(row);
+                    _pg_msg_free(msg);
+                    _pg_poison(conn);
+                    ret2(rows, -1);
+                }
             }
         }
         elif (mtype == PG_MSG_ERROR) {
@@ -1131,7 +1115,8 @@ fn _pg_query_st(conn, sql, collect) {
     ret2(rows, status);
 }
 
-# Execute a SQL query. Returns vec of rows, where each row is a vec of column values (C strings).
+# Execute a SQL query. Returns vec of rows, where each row is a vec of column
+# values (C strings), or 0 when no memory is left. Release it with pg_rows_free.
 fn pg_query(conn, sql) {
     return _pg_query_st(conn, sql, 1);
 }
@@ -1151,19 +1136,22 @@ fn pg_rows_free(rows) {
     if (rows == 0) { return 0; }
     var i = 0;
     while (i < vec_len(rows)) {
-        var row = vec_get(rows, i);
-        if (row != 0) {
-            var c = 0;
-            while (c < vec_len(row)) {
-                var cell = vec_get(row, c);
-                if (cell != 0) { fl_free(cell); }
-                c = c + 1;
-            }
-            _majra_vec_free(row);
-        }
+        pg_row_free(vec_get(rows, i));
         i = i + 1;
     }
     _majra_vec_free(rows);
+    return 0;
+}
+
+# Release one row with its cells, as pg_get_workflow_def returns it (2.14.0).
+fn pg_row_free(row) {
+    if (row == 0) { return 0; }
+    var c = 0;
+    while (c < vec_len(row)) {
+        fl_free(vec_get(row, c));
+        c = c + 1;
+    }
+    _majra_vec_free(row);
     return 0;
 }
 
@@ -1173,54 +1161,48 @@ fn pg_rows_free(rows) {
 # the text could not be built).
 fn _pg_q_exec(conn, q) {
     var sql = _pg_q_sql(q);
+    var none = 0;
     var st = -1;
-    if (sql != 0) {
-        _pg_query_st(conn, sql, 0);
-        st = rethi();
-    }
+    if (sql != 0) { none, st = _pg_query_st(conn, sql, 0); }
     _pg_q_free(q);
     return st;
 }
 
-# Initialize tables for workflow storage.
+# Initialize tables for workflow storage. Returns 0, or -1 when a statement could
+# not be sent or the server refused it; the rest run all the same. (Until 2.14.0
+# the answer was 0 whatever happened.)
 fn pg_init_workflow_tables(conn) {
-    {
-        var q = _pg_q_new();
-        if (q != 0) {
-            _pg_q_cstr(q, "CREATE TABLE IF NOT EXISTS majra_workflow_definitions (id TEXT PRIMARY KEY, ");
-            _pg_q_cstr(q, "name TEXT NOT NULL, description TEXT, steps_json TEXT NOT NULL DEFAULT '[]', ");
-            _pg_q_cstr(q, "enabled BOOLEAN NOT NULL DEFAULT TRUE, version INTEGER NOT NULL DEFAULT 1, ");
-            _pg_q_cstr(q, "created_by TEXT NOT NULL DEFAULT 'system', created_at BIGINT NOT NULL, ");
-            _pg_q_cstr(q, "updated_at BIGINT NOT NULL)");
-            _pg_q_exec(conn, q);
-        }
-    }
-    {
-        var q = _pg_q_new();
-        if (q != 0) {
-            _pg_q_cstr(q, "CREATE TABLE IF NOT EXISTS majra_workflow_runs (id TEXT PRIMARY KEY, ");
-            _pg_q_cstr(q, "workflow_id TEXT NOT NULL, workflow_name TEXT NOT NULL, ");
-            _pg_q_cstr(q, "status TEXT NOT NULL DEFAULT 'pending', input_json TEXT, output_json TEXT, ");
-            _pg_q_cstr(q, "error TEXT, triggered_by TEXT NOT NULL DEFAULT 'manual', ");
-            _pg_q_cstr(q, "created_at BIGINT NOT NULL, ");
-            _pg_q_cstr(q, "started_at BIGINT, completed_at BIGINT)");
-            _pg_q_exec(conn, q);
-        }
-    }
-    {
-        var q = _pg_q_new();
-        if (q != 0) {
-            _pg_q_cstr(q, "CREATE TABLE IF NOT EXISTS majra_workflow_step_runs (id TEXT PRIMARY KEY, ");
-            _pg_q_cstr(q, "run_id TEXT NOT NULL, step_id TEXT NOT NULL, step_name TEXT NOT NULL, ");
-            _pg_q_cstr(q, "status TEXT NOT NULL DEFAULT 'pending', input_json TEXT, output_json TEXT, ");
-            _pg_q_cstr(q, "error TEXT, attempt INTEGER NOT NULL DEFAULT 1, started_at BIGINT, ");
-            _pg_q_cstr(q, "completed_at BIGINT, duration_ms BIGINT)");
-            _pg_q_exec(conn, q);
-        }
-    }
-    # Non-collecting (2.10.1): pg_exec collects a rows vec, which these dropped.
-    _pg_query_st(conn, "CREATE INDEX IF NOT EXISTS idx_majra_wf_runs_workflow ON majra_workflow_runs(workflow_id)", 0);
-    _pg_query_st(conn, "CREATE INDEX IF NOT EXISTS idx_majra_wf_step_runs_run ON majra_workflow_step_runs(run_id)", 0);
+    var rc = 0;
+    if (_pg_ddl(conn,
+        "CREATE TABLE IF NOT EXISTS majra_workflow_definitions (id TEXT PRIMARY KEY, "
+        + "name TEXT NOT NULL, description TEXT, steps_json TEXT NOT NULL DEFAULT '[]', "
+        + "enabled BOOLEAN NOT NULL DEFAULT TRUE, version INTEGER NOT NULL DEFAULT 1, "
+        + "created_by TEXT NOT NULL DEFAULT 'system', created_at BIGINT NOT NULL, "
+        + "updated_at BIGINT NOT NULL)") != 0) { rc = -1; }
+    if (_pg_ddl(conn,
+        "CREATE TABLE IF NOT EXISTS majra_workflow_runs (id TEXT PRIMARY KEY, "
+        + "workflow_id TEXT NOT NULL, workflow_name TEXT NOT NULL, "
+        + "status TEXT NOT NULL DEFAULT 'pending', input_json TEXT, output_json TEXT, "
+        + "error TEXT, triggered_by TEXT NOT NULL DEFAULT 'manual', "
+        + "created_at BIGINT NOT NULL, "
+        + "started_at BIGINT, completed_at BIGINT)") != 0) { rc = -1; }
+    if (_pg_ddl(conn,
+        "CREATE TABLE IF NOT EXISTS majra_workflow_step_runs (id TEXT PRIMARY KEY, "
+        + "run_id TEXT NOT NULL, step_id TEXT NOT NULL, step_name TEXT NOT NULL, "
+        + "status TEXT NOT NULL DEFAULT 'pending', input_json TEXT, output_json TEXT, "
+        + "error TEXT, attempt INTEGER NOT NULL DEFAULT 1, started_at BIGINT, "
+        + "completed_at BIGINT, duration_ms BIGINT)") != 0) { rc = -1; }
+    if (_pg_ddl(conn, "CREATE INDEX IF NOT EXISTS idx_majra_wf_runs_workflow "
+        + "ON majra_workflow_runs(workflow_id)") != 0) { rc = -1; }
+    if (_pg_ddl(conn, "CREATE INDEX IF NOT EXISTS idx_majra_wf_step_runs_run "
+        + "ON majra_workflow_step_runs(run_id)") != 0) { rc = -1; }
+    return rc;
+}
+
+# One statement that returns no rows: its _pg_query_st status.
+fn _pg_ddl(conn, sql) {
+    var none, st = _pg_query_st(conn, sql, 0);
+    return st;
 }
 
 # Save a workflow definition (upsert). Returns 0, or -1 on failure.
@@ -1229,6 +1211,10 @@ fn pg_init_workflow_tables(conn) {
 # be built — a read-only hot standby after failover, a missing table, a
 # statement_timeout or a dead connection all reported the definition as
 # persisted.
+#
+# created_at and updated_at are wall-clock milliseconds since 1970 (2.14.0). They
+# were read from the monotonic clock, whose zero is each machine's last boot: two
+# rows could not be compared, nor a row with anything after a reboot.
 fn pg_save_workflow_def(conn, def_id, name, steps_json) {
     var q = _pg_q_new();
     if (q == 0) { return -1; }
@@ -1239,7 +1225,7 @@ fn pg_save_workflow_def(conn, def_id, name, steps_json) {
     if (_pg_q_lit(q, name) < 0) { _pg_q_free(q); return -1; }
     _pg_q_cstr(q, ", ");
     if (_pg_q_lit(q, steps_json) < 0) { _pg_q_free(q); return -1; }
-    var now = time_now_ns() / 1000000;
+    var now = time_epoch_ns() / 1000000;
     _pg_q_cstr(q, ", ");
     _pg_q_int(q, now);
     _pg_q_cstr(q, ", ");
@@ -1250,8 +1236,9 @@ fn pg_save_workflow_def(conn, def_id, name, steps_json) {
     return 0;
 }
 
-# Get a workflow definition by ID. Returns first row or 0 (not found, or the
-# query failed).
+# Get a workflow definition by ID. Returns its row, {id, name, steps_json}, or 0
+# (not found, or the query failed). The row is the caller's: release it with
+# pg_row_free (2.14.0; the result around it used to leak with every call).
 fn pg_get_workflow_def(conn, def_id) {
     var q = _pg_q_new();
     if (q == 0) { return 0; }
@@ -1259,12 +1246,15 @@ fn pg_get_workflow_def(conn, def_id) {
     if (_pg_q_lit(q, def_id) < 0) { _pg_q_free(q); return 0; }
     var sql = _pg_q_sql(q);
     if (sql == 0) { _pg_q_free(q); return 0; }
-    var rows = _pg_query_st(conn, sql, 1);
-    var st = rethi();
+    var rows, st = _pg_query_st(conn, sql, 1);
     _pg_q_free(q);
-    if (st != 0) { return 0; }
-    if (vec_len(rows) == 0) { return 0; }
-    return vec_get(rows, 0);
+    var row = 0;
+    if (st == 0 && vec_len(rows) > 0) {
+        row = vec_get(rows, 0);
+        vec_set(rows, 0, 0);            # the caller's from here on
+    }
+    pg_rows_free(rows);
+    return row;
 }
 
 # Delete a workflow definition. Returns 0, or -1 on failure (including a

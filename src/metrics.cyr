@@ -32,9 +32,10 @@ var METRICS_VTABLE_SIZE = 176;
 # No-op function for default vtable slots (1-arg and 2-arg versions both just return 0)
 fn _metrics_noop(a, b) { return 0; }
 
-# Create a no-op metrics vtable.
+# Create a no-op metrics vtable. 0 when no memory is left.
 fn noop_metrics() {
     var vt = fl_alloc(METRICS_VTABLE_SIZE);
+    if (vt == 0) { return 0; }
     var i = 0;
     while (i < 22) {
         store64(vt + i * 8, &_metrics_noop);
@@ -47,7 +48,8 @@ fn noop_metrics() {
 # Each hook is called with all of its arguments: fncall2 for the two-argument
 # slots, fncall3 / fncall4 for the four wider ones. A callback may declare fewer
 # parameters than its slot passes — the extras arrive in registers it never
-# reads — so a two-parameter callback works in any slot.
+# reads — so a two-parameter callback works in any slot. Each helper returns
+# what its hook returned.
 #
 # ⚠ DEPRECATED since 2.12.0, removed at 3.0.0: `_metrics_arg3` / `_metrics_arg4`.
 # Through 2.11.0 the four wider hooks were dispatched with fncall2 and their
@@ -62,96 +64,96 @@ var _metrics_arg3 = 0;
 var _metrics_arg4 = 0;
 
 fn metrics_queue_enqueued(vt, name, priority) {
-    fncall2(load64(vt), name, priority);
+    return fncall2(load64(vt), name, priority);
 }
 
 fn metrics_queue_dequeued(vt, name, priority) {
-    fncall2(load64(vt + 8), name, priority);
+    return fncall2(load64(vt + 8), name, priority);
 }
 
 fn metrics_queue_state_changed(vt, name, from, to) {
     _metrics_arg3 = to;
-    fncall3(load64(vt + 16), name, from, to);
+    return fncall3(load64(vt + 16), name, from, to);
 }
 
 fn metrics_queue_depth(vt, name, depth) {
-    fncall2(load64(vt + 24), name, depth);
+    return fncall2(load64(vt + 24), name, depth);
 }
 
 fn metrics_queue_running(vt, name, count) {
-    fncall2(load64(vt + 32), name, count);
+    return fncall2(load64(vt + 32), name, count);
 }
 
 fn metrics_pubsub_published(vt, topic, sub_count) {
-    fncall2(load64(vt + 40), topic, sub_count);
+    return fncall2(load64(vt + 40), topic, sub_count);
 }
 
 fn metrics_pubsub_dropped(vt, topic) {
-    fncall2(load64(vt + 48), topic, 0);
+    return fncall2(load64(vt + 48), topic, 0);
 }
 
 fn metrics_heartbeat_transition(vt, node_id, from, to) {
     _metrics_arg3 = to;
-    fncall3(load64(vt + 56), node_id, from, to);
+    return fncall3(load64(vt + 56), node_id, from, to);
 }
 
 fn metrics_heartbeat_evicted(vt, node_id) {
-    fncall2(load64(vt + 64), node_id, 0);
+    return fncall2(load64(vt + 64), node_id, 0);
 }
 
 fn metrics_ratelimit_allowed(vt, key) {
-    fncall2(load64(vt + 72), key, 0);
+    return fncall2(load64(vt + 72), key, 0);
 }
 
 fn metrics_ratelimit_rejected(vt, key) {
-    fncall2(load64(vt + 80), key, 0);
+    return fncall2(load64(vt + 80), key, 0);
 }
 
 fn metrics_ratelimit_evicted(vt, count) {
-    fncall2(load64(vt + 88), count, 0);
+    return fncall2(load64(vt + 88), count, 0);
 }
 
 fn metrics_relay_sent(vt, from, seq) {
-    fncall2(load64(vt + 96), from, seq);
+    return fncall2(load64(vt + 96), from, seq);
 }
 
 fn metrics_relay_received(vt, from, seq) {
-    fncall2(load64(vt + 104), from, seq);
+    return fncall2(load64(vt + 104), from, seq);
 }
 
 fn metrics_relay_duplicate_dropped(vt, from, seq) {
-    fncall2(load64(vt + 112), from, seq);
+    return fncall2(load64(vt + 112), from, seq);
 }
 
 fn metrics_barrier_arrived(vt, name, arrived, expected) {
     _metrics_arg3 = expected;
-    fncall3(load64(vt + 120), name, arrived, expected);
+    return fncall3(load64(vt + 120), name, arrived, expected);
 }
 
 fn metrics_barrier_released(vt, name) {
-    fncall2(load64(vt + 128), name, 0);
+    return fncall2(load64(vt + 128), name, 0);
 }
 
 fn metrics_workflow_run_started(vt, workflow_id) {
-    fncall2(load64(vt + 136), workflow_id, 0);
+    return fncall2(load64(vt + 136), workflow_id, 0);
 }
 
 fn metrics_workflow_run_completed(vt, workflow_id, duration_ms) {
-    fncall2(load64(vt + 144), workflow_id, duration_ms);
+    return fncall2(load64(vt + 144), workflow_id, duration_ms);
 }
 
 fn metrics_workflow_run_failed(vt, workflow_id, duration_ms) {
-    fncall2(load64(vt + 152), workflow_id, duration_ms);
+    return fncall2(load64(vt + 152), workflow_id, duration_ms);
 }
 
 fn metrics_workflow_step_started(vt, workflow_id, step_id) {
-    fncall2(load64(vt + 160), workflow_id, step_id);
+    return fncall2(load64(vt + 160), workflow_id, step_id);
 }
 
 fn metrics_workflow_step_finished(vt, workflow_id, step_id, status, duration_ms) {
     _metrics_arg3 = status;
     _metrics_arg4 = duration_ms;
-    fncall4(load64(vt + 168), workflow_id, step_id, status, duration_ms);
+    return fncall4(load64(vt + 168), workflow_id, step_id, status, duration_ms);
 }
 
 # --- Counting metrics (for testing) ---
@@ -167,6 +169,7 @@ fn _counting_queue_enqueued(name, priority) {
 
 fn counting_metrics() {
     var vt = noop_metrics();
+    if (vt == 0) { return 0; }
     _counting_metrics_enqueued = 0;
     store64(vt, &_counting_queue_enqueued);
     return vt;

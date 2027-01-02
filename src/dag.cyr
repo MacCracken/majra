@@ -44,8 +44,10 @@ enum TriggerMode {
 #   offset 32: error_policy (i64)
 #   offset 40: retry_max (i64)
 
+# Returns 0 when no memory is left, as every `_new` in this file does.
 fn workflow_step_new(id, name) {
     var s = fl_alloc(48);
+    if (s == 0) { return 0; }
     store64(s, id);
     store64(s + 8, name);
     store64(s + 16, vec_new());
@@ -56,19 +58,22 @@ fn workflow_step_new(id, name) {
 }
 
 fn step_add_dep(step, dep_id) {
-    vec_push(load64(step + 16), dep_id);
+    return vec_push(load64(step + 16), dep_id);
 }
 
 fn step_set_retry(step, max_retries) {
     store64(step + 40, max_retries);
+    return 0;
 }
 
 fn step_set_error_policy(step, policy) {
     store64(step + 32, policy);
+    return 0;
 }
 
 fn step_set_trigger_mode(step, mode) {
     store64(step + 24, mode);
+    return 0;
 }
 
 # WorkflowDefinition struct (32 bytes):
@@ -79,6 +84,7 @@ fn step_set_trigger_mode(step, mode) {
 
 fn workflow_def_new(id, name) {
     var d = fl_alloc(40);
+    if (d == 0) { return 0; }
     store64(d, id);
     store64(d + 8, name);
     store64(d + 16, vec_new());
@@ -125,7 +131,7 @@ fn workflow_def_max_parallel(def) {
 }
 
 fn workflow_def_add_step(def, step) {
-    vec_push(load64(def + 16), step);
+    return vec_push(load64(def + 16), step);
 }
 
 # StepResult struct (24 bytes):
@@ -135,6 +141,7 @@ fn workflow_def_add_step(def, step) {
 
 fn step_result_new(status, output, error_msg) {
     var sr = fl_alloc(24);
+    if (sr == 0) { return 0; }
     store64(sr, status);
     store64(sr + 8, output);
     store64(sr + 16, error_msg);
@@ -150,7 +157,13 @@ fn step_result_new(status, output, error_msg) {
 
 fn workflow_context_new(input) {
     var ctx = fl_alloc(16);
-    store64(ctx, _majra_map_new());
+    var results = _majra_map_new();
+    if (ctx == 0 || results == 0) {
+        _majra_map_free(results);
+        fl_free(ctx);
+        return 0;
+    }
+    store64(ctx, results);
     store64(ctx + 8, input);
     return ctx;
 }
@@ -159,8 +172,9 @@ fn context_get_step_result(ctx, step_id) {
     return map_get(load64(ctx), step_id);
 }
 
+# Returns 0, or -1 when no memory is left to note it.
 fn context_set_step_result(ctx, step_id, result) {
-    _majra_map_set(load64(ctx), step_id, result);
+    return _majra_map_set(load64(ctx), step_id, result);
 }
 
 # Check if a step's dependencies are satisfied.
@@ -189,7 +203,8 @@ fn _deps_satisfied(step, ctx) {
 }
 
 # Topological sort into tiers (Kahn's algorithm).
-# Returns a vec of vecs (each inner vec is a tier of step pointers).
+# Returns a vec of vecs (each inner vec is a tier of step pointers), or 0 for a
+# malformed DAG and when no memory is left.
 fn _compute_tiers(def) {
     var steps = load64(def + 16);
     var num_steps = vec_len(steps);
@@ -202,16 +217,15 @@ fn _compute_tiers(def) {
     # dropped from the schedule. Detect it and refuse the workflow instead:
     # returning a partial DAG that looks complete is the worse failure.
     var in_degree = _majra_map_new();
+    if (tiers == 0 || in_degree == 0) { return _dag_tiers_refuse(tiers, in_degree, 0); }
     var i = 0;
     while (i < num_steps) {
         var s = vec_get(steps, i);
         var sid = load64(s);
-        if (map_has(in_degree, sid) == 1) {
-            _majra_map_free(in_degree);
-            _dag_tiers_free(tiers);
-            return 0;
+        if (map_has(in_degree, sid) == 1) { return _dag_tiers_refuse(tiers, in_degree, 0); }
+        if (_majra_map_set(in_degree, sid, vec_len(load64(s + 16))) != 0) {
+            return _dag_tiers_refuse(tiers, in_degree, 0);
         }
-        _majra_map_set(in_degree, sid, vec_len(load64(s + 16)));
         i = i + 1;
     }
 
@@ -219,13 +233,14 @@ fn _compute_tiers(def) {
     var remaining = num_steps;
     while (remaining > 0) {
         var tier = _majra_vec_new();
+        if (tier == 0) { return _dag_tiers_refuse(tiers, in_degree, 0); }
         i = 0;
         while (i < num_steps) {
             var s = vec_get(steps, i);
             var sid = load64(s);
             if (map_get(in_degree, sid) == 0) {
-                _majra_vec_push(tier, s);
-                _majra_map_set(in_degree, sid, -1);
+                if (_majra_vec_push(tier, s) != 0) { return _dag_tiers_refuse(tiers, in_degree, tier); }
+                _majra_map_set(in_degree, sid, -1);     # a known key: takes no memory
             }
             i = i + 1;
         }
@@ -237,10 +252,7 @@ fn _compute_tiers(def) {
             # workflow_execute ran part of the DAG and reported success — a
             # workflow silently missing its tail. Return 0 so the caller can
             # tell a malformed DAG from a completed one.
-            _majra_vec_free(tier);
-            _majra_map_free(in_degree);
-            _dag_tiers_free(tiers);
-            return 0;
+            return _dag_tiers_refuse(tiers, in_degree, tier);
         }
         # Reduce in-degree for dependents
         var j = 0;
@@ -270,11 +282,20 @@ fn _compute_tiers(def) {
             j = j + 1;
         }
         remaining = remaining - vec_len(tier);
-        _majra_vec_push(tiers, tier);
+        if (_majra_vec_push(tiers, tier) != 0) { return _dag_tiers_refuse(tiers, in_degree, tier); }
     }
 
     _majra_map_free(in_degree);
     return tiers;
+}
+
+# Give back what _compute_tiers has so far, each of them or 0. Returns 0, which it
+# hands back.
+fn _dag_tiers_refuse(tiers, in_degree, tier) {
+    _majra_vec_free(tier);
+    _majra_map_free(in_degree);
+    _dag_tiers_free(tiers);
+    return 0;
 }
 
 # Release what _compute_tiers built (2.10.1: freelist vecs, so they can be).
@@ -304,16 +325,17 @@ fn workflow_context_free(ctx) {
     return 0;
 }
 
-# Run one step: retry loop and backoff. Returns a StepResult, never 0.
+# Run one step: retry loop and backoff. Returns a StepResult, or 0 when majra had
+# no memory for one of its own.
 #
 # Pure with respect to the context — it READS ctx (via the caller's dependency
 # check) but never writes it, which is what makes it safe to run several of
 # these on different threads. All context writes happen on the coordinating
 # thread after the batch finishes.
 #
-# The returned status is always COMPLETED, SKIPPED or FAILED. rethi() is 1 when
-# majra built the result (the null / non-terminal wrappers) — the run frees those
-# — and 0 when it is the executor's own.
+# The returned status is always COMPLETED, SKIPPED or FAILED. The second value is 1
+# when majra built the result (the null / non-terminal wrappers) — the run frees
+# those — and 0 when it is the executor's own.
 fn _dag_run_step(step, ctx, executor_fn) {
     var max_retries = load64(step + 40);
     # ⚠ A negative retry_max made the loop condition false at once, so the
@@ -373,26 +395,26 @@ fn _dag_run_step(step, ctx, executor_fn) {
 #   offset 16: executor_fn
 #   offset 24: result   — the worker's OWN slot; no two jobs share one
 #   offset 32: skipped  — 1 if dependencies were unsatisfied
-#   offset 40: pending  — the batch's in-flight counter word (parallel only)
+#   offset 40: pending  — the word its batch counts down in
 #   offset 48: inline   — 1 if the spawn failed and the coordinator runs it
 #   offset 56: made     — 1 if majra built the result (2.10.1); the run frees those
 fn _dag_worker(job) {
     if (load64(job + 32) == 1) { return 0; }
-    var r = _dag_run_step(load64(job), load64(job + 8), load64(job + 16));
-    var made = rethi();
+    var r, made = _dag_run_step(load64(job), load64(job + 8), load64(job + 16));
     store64(job + 24, r);
     store64(job + 56, made);
     return 0;
 }
 
-# 1 if this job ran, failed, and its step's POLICY_FAIL aborts the run. The run
-# phase stops on exactly this condition and the apply loop aborts on the same
-# one, so it never reaches (or dereferences the 0 result of) an unstarted job.
+# 1 if this job, which has run, ends the run: it failed and its step's policy is
+# POLICY_FAIL, or there was no memory for its result. The run phase stops on exactly
+# this condition and the apply loop aborts on the same one, so it never reaches an
+# unstarted job.
 # ⚠ Keep the two in step if either changes.
 fn _dag_job_aborts(job) {
     if (load64(job + 32) == 1) { return 0; }
     var r = load64(job + 24);
-    if (r == 0) { return 0; }
+    if (r == 0) { return 1; }
     if (load64(r) != STEP_FAILED) { return 0; }
     if (load64(load64(job) + 32) != POLICY_FAIL) { return 0; }
     return 1;
@@ -415,9 +437,21 @@ fn _dag_batch_worker(job) {
     return 0;
 }
 
+# Note a StepResult that majra built in `made`, which the run frees. Returns it, or
+# 0 when no memory is left for it or for the note.
+fn _dag_own(made, result) {
+    if (result == 0) { return 0; }
+    if (_majra_vec_push(made, result) != 0) {
+        fl_free(result);
+        return 0;
+    }
+    return result;
+}
+
 # Execute a workflow definition with a given executor function and input.
 # executor_fn(step_ptr, ctx_ptr) -> StepResult ptr
-# Returns: RUN_COMPLETED, or RUN_FAILED (including for a malformed DAG).
+# Returns: RUN_COMPLETED, or RUN_FAILED (including for a malformed DAG, and when no
+# memory is left to go on).
 #
 # Steps within a tier execute serially unless workflow_def_set_parallel raised
 # the width; then they run in bounded batches of detached worker threads.
@@ -430,23 +464,23 @@ fn _dag_batch_worker(job) {
 fn workflow_execute(def, executor_fn, input) {
     var ctx = workflow_context_new(input);
     var tiers = _compute_tiers(def);
-    # _compute_tiers returns 0 for a malformed DAG (a dependency cycle, a
-    # dangling dependency id, or duplicate step ids). Running the schedulable
-    # prefix and reporting success is exactly the failure this guards.
-    if (tiers == 0) {
-        # The context was allocated above; release it rather than abandon it on
-        # the one path that returns before the run starts.
-        workflow_context_free(ctx);
-        return RUN_FAILED;
-    }
-    var num_tiers = vec_len(tiers);
-    var final_status = RUN_COMPLETED;
     # StepResults majra builds (SKIPPED for unmet dependencies and POLICY_SKIP,
     # the null / non-terminal wrappers); freed with the run. 2.10.1.
     var made = _majra_vec_new();
+    # _compute_tiers returns 0 for a malformed DAG (a dependency cycle, a
+    # dangling dependency id, or duplicate step ids). Running the schedulable
+    # prefix and reporting success is exactly the failure this guards.
+    if (ctx == 0 || tiers == 0 || made == 0) {
+        _dag_run_free(ctx, tiers, made);
+        return RUN_FAILED;
+    }
+    var num_tiers = vec_len(tiers);
+    var width = load64(def + 32);
+    if (width < 1) { width = 1; }
+    var final_status = RUN_COMPLETED;
 
     var t = 0;
-    while (t < num_tiers) {
+    while (t < num_tiers && final_status == RUN_COMPLETED) {
         var tier = vec_get(tiers, t);
         var tier_len = vec_len(tier);
 
@@ -461,137 +495,116 @@ fn workflow_execute(def, executor_fn, input) {
         # deferring all context writes until after the batch finishes is
         # equivalent to writing them as we go, and it is what keeps the
         # executor from needing to synchronise against majra's own state.
-        var width = load64(def + 32);
-        if (width < 1) { width = 1; }
-
-        var jobs = fl_alloc(tier_len * 8);
+        #
+        # One block for the tier: its jobs, 64 bytes each, and behind them the
+        # word a batch counts down in.
+        var jobs = fl_alloc(tier_len * 64 + 8);
+        if (jobs == 0) {
+            final_status = RUN_FAILED;
+            break;
+        }
+        memset(jobs, 0, tier_len * 64 + 8);
+        var pending = jobs + tier_len * 64;
         var s = 0;
         while (s < tier_len) {
+            var job = jobs + s * 64;
             var step_j = vec_get(tier, s);
-            var job = fl_alloc(64);
             store64(job, step_j);
             store64(job + 8, ctx);
             store64(job + 16, executor_fn);
-            store64(job + 24, 0);
-            var unsat = 0;
-            if (_deps_satisfied(step_j, ctx) == 0) { unsat = 1; }
-            store64(job + 32, unsat);
-            store64(job + 40, 0);
-            store64(job + 48, 0);
-            store64(job + 56, 0);
-            store64(jobs + s * 8, job);
+            if (_deps_satisfied(step_j, ctx) == 0) { store64(job + 32, 1); }
+            store64(job + 40, pending);
             s = s + 1;
         }
 
         if (width == 1 || tier_len == 1) {
             s = 0;
             while (s < tier_len) {
-                _dag_worker(load64(jobs + s * 8));
+                _dag_worker(jobs + s * 64);
                 # Fail fast: later tier-mates keep result 0 and are never
                 # applied — the apply loop aborts at this same job.
-                if (_dag_job_aborts(load64(jobs + s * 8)) == 1) { break; }
+                if (_dag_job_aborts(jobs + s * 64) == 1) { break; }
                 s = s + 1;
             }
         } else {
             # Bounded batches rather than a thread per step: `width` is a
             # concurrency cap, not a suggestion.
-            var pending = fl_alloc(8);
             var base = 0;
             while (base < tier_len) {
                 var n = width;
                 if (base + n > tier_len) { n = tier_len - base; }
                 # The counter is set BEFORE any worker can decrement it.
                 store64(pending, n);
-                var k = 0;
-                while (k < n) {
-                    var bj = load64(jobs + (base + k) * 8);
-                    store64(bj + 40, pending);
-                    if (thread_create_detached(&_dag_batch_worker, bj) == 0) {
-                        store64(bj + 48, 1);
-                    }
+                var k = base;
+                while (k < base + n) {
+                    var bj = jobs + k * 64;
+                    if (thread_create_detached(&_dag_batch_worker, bj) == 0) { store64(bj + 48, 1); }
                     k = k + 1;
                 }
                 # A failed spawn's step must still run — inline it rather than
                 # silently skipping it. It decrements the counter itself.
-                k = 0;
-                while (k < n) {
-                    var ij = load64(jobs + (base + k) * 8);
+                k = base;
+                while (k < base + n) {
+                    var ij = jobs + k * 64;
                     if (load64(ij + 48) == 1) { _dag_batch_worker(ij); }
                     k = k + 1;
                 }
                 # Wait for the batch. One load per iteration feeds both the
                 # test and FUTEX_WAIT, so a decrement in between makes the
                 # kernel see a mismatch and return rather than park.
-                var left = load64(pending);
+                var left = atomic_load_acquire(pending);
                 while (left != 0) {
-                    # agnos never gets here: its detached bodies ran inline.
                     _majra_wait(pending, left);
-                    left = load64(pending);
+                    left = atomic_load_acquire(pending);
                 }
-                base = base + n;
                 # Fail fast between batches: every unstarted job comes after
                 # the failing one in tier order, so the apply loop stops first.
                 var stop = 0;
-                k = base - n;
-                while (k < base) {
-                    if (_dag_job_aborts(load64(jobs + k * 8)) == 1) { stop = 1; }
+                k = base;
+                while (k < base + n) {
+                    if (_dag_job_aborts(jobs + k * 64) == 1) { stop = 1; }
                     k = k + 1;
                 }
                 if (stop == 1) { break; }
+                base = base + n;
             }
-            # A worker's FUTEX_WAKE can land after this free (it decrements,
-            # then wakes). fl_free does not unmap, so that is at worst a
-            # spurious wake for a later user of the block, which every futex
-            # waiter in majra and the stdlib already re-checks for.
-            fl_free(pending);
         }
 
         # --- Apply results, in tier order ---
-        s = 0;
-        var abort = 0;
-        while (s < tier_len && abort == 0) {
-            var job2 = load64(jobs + s * 8);
-            var step2 = load64(job2);
-            var step_id = load64(step2);
-
-            if (load64(job2 + 32) == 1) {
-                var skr = step_result_new(STEP_SKIPPED, 0, 0);
-                _majra_vec_push(made, skr);
-                context_set_step_result(ctx, step_id, skr);
-            } else {
-                var result = load64(job2 + 24);
-                context_set_step_result(ctx, step_id, result);
-
-                if (load64(result) == STEP_FAILED) {
-                    var policy = load64(step2 + 32);
-                    if (policy == POLICY_FAIL) {
-                        final_status = RUN_FAILED;
-                        abort = 1;
-                    }
-                    if (policy == POLICY_SKIP) {
-                        var psr = step_result_new(STEP_SKIPPED, 0, 0);
-                        _majra_vec_push(made, psr);
-                        context_set_step_result(ctx, step_id, psr);
-                    }
-                    # POLICY_CONTINUE: keep going
-                }
-            }
-            s = s + 1;
-        }
-
+        #
+        # First the results majra built: from here on the run frees them.
         s = 0;
         while (s < tier_len) {
-            var jf = load64(jobs + s * 8);
-            if (load64(jf + 56) == 1) { _majra_vec_push(made, load64(jf + 24)); }
-            fl_free(jf);
+            var mj = jobs + s * 64;
+            if (load64(mj + 56) == 1) { store64(mj + 24, _dag_own(made, load64(mj + 24))); }
             s = s + 1;
         }
-        fl_free(jobs);
+        s = 0;
+        while (s < tier_len && final_status == RUN_COMPLETED) {
+            var job2 = jobs + s * 64;
+            var step2 = load64(job2);
+            var result = load64(job2 + 24);
 
-        if (abort == 1) {
-            _dag_run_free(ctx, tiers, made);
-            return final_status;
+            if (load64(job2 + 32) == 1) {
+                result = _dag_own(made, step_result_new(STEP_SKIPPED, 0, 0));
+            } elif (result != 0 && load64(result) == STEP_FAILED) {
+                var policy = load64(step2 + 32);
+                if (policy == POLICY_FAIL) { final_status = RUN_FAILED; }
+                if (policy == POLICY_SKIP) { result = _dag_own(made, step_result_new(STEP_SKIPPED, 0, 0)); }
+                # POLICY_CONTINUE: keep going
+            }
+            # ⚠ A result that is not noted would leave the steps behind this one
+            # skipped, in a run that says it completed.
+            if (result == 0) { final_status = RUN_FAILED; }
+            elif (context_set_step_result(ctx, load64(step2), result) != 0) { final_status = RUN_FAILED; }
+            s = s + 1;
         }
+
+        # A worker's FUTEX_WAKE can land after this free (it decrements, then
+        # wakes). A wake never reads the word, so that is at worst a spurious wake
+        # for a later user of the block, which every futex waiter in majra and the
+        # stdlib already re-checks for.
+        fl_free(jobs);
         t = t + 1;
     }
 
@@ -600,13 +613,12 @@ fn workflow_execute(def, executor_fn, input) {
 }
 
 # Tear down one run: the results majra built, the context and its map, and the
-# tier structures. Every worker has finished before this runs (each batch waits
+# tier structures, each of them or 0. Every worker has finished before this runs (each batch waits
 # for its pending count), so nothing still reads them.
 fn _dag_run_free(ctx, tiers, made) {
     var i = 0;
-    while (i < vec_len(made)) {
-        var r = vec_get(made, i);
-        if (r != 0) { fl_free(r); }
+    while (made != 0 && i < vec_len(made)) {
+        fl_free(vec_get(made, i));
         i = i + 1;
     }
     _majra_vec_free(made);
@@ -622,13 +634,14 @@ fn _dag_run_free(ctx, tiers, made) {
 
 fn workflow_storage_new() {
     var ws = fl_alloc(16);
+    if (ws == 0) { return 0; }
     store64(ws, map_new());
     store64(ws + 8, map_new());
     return ws;
 }
 
 fn storage_save_def(ws, def) {
-    map_set(load64(ws), load64(def), def);
+    return map_set(load64(ws), load64(def), def);
 }
 
 fn storage_get_def(ws, id) {
@@ -641,16 +654,23 @@ fn storage_delete_def(ws, id) {
 
 # Every stored definition, in slot order. The list is the caller's: release it
 # with majra_list_free (2.11.0 — map_values built it on the bump allocator,
-# which never frees). The definitions themselves stay the storage's.
+# which never frees). The definitions themselves stay the storage's. 0 when no
+# memory is left, for a list that would lack one too.
 fn storage_list_defs(ws) {
     var m = load64(ws);
     var out = _majra_vec_new();
+    if (out == 0) { return 0; }
     var entries = map_entries(m);
     var cap = map_cap(m);
     var i = 0;
     while (i < cap) {
         var ep = entries + i * 24;
-        if (load64(ep + 16) == 1) { _majra_vec_push(out, load64(ep + 8)); }
+        if (load64(ep + 16) == 1) {
+            if (_majra_vec_push(out, load64(ep + 8)) != 0) {
+                _majra_vec_free(out);
+                return 0;
+            }
+        }
         i = i + 1;
     }
     return out;

@@ -20,10 +20,6 @@ env:
   # across all CI steps. Same pattern as agnosys CI post-5.10.x.
   CYRIUS_NO_WARN_SHADOW_LIB: "1"
 
-  # Whole-program dead-code elimination — keeps binaries lean and
-  # matches the agnosys/agnostik CI pattern.
-  CYRIUS_DCE: "1"
-
 jobs:
   build-and-test:
     name: Build & Test
@@ -94,6 +90,12 @@ jobs:
             exit 1
           fi
           echo "Manifest covers all main.cyr src/ includes."
+          # And every module is in at least one bundle.
+          for f in src/*.cyr; do
+            [ "$f" = src/main.cyr ] && continue
+            grep -q "\"$f\"" cyrius.cyml || { echo "FAIL: $f is in no [lib] profile"; exit 1; }
+          done
+          echo "Every src/ module is in a bundle."
 
       - name: Build
         run: |
@@ -111,8 +113,8 @@ jobs:
         # build-time warning on any toolchain, and this lane is x86-only,
         # so the assertions 2.7.3 added only catch a reintroduction when
         # run on aarch64. This grep is the belt: no `syscall(<number>` in
-        # code (comments excepted), and no `var SYS_*` outside the five
-        # ESYSXLAT-routed networking rows src/ipc.cyr keeps target-neutral.
+        # code (comments excepted), and no `var SYS_*` but the one number
+        # src/ipc.cyr keeps, shutdown(2)'s, which no peer names.
         run: |
           set -e
           hits=$(grep -rnE 'syscall\([0-9]' src tests fuzz benches examples | grep -vE ':[[:space:]]*#' || true)
@@ -120,25 +122,25 @@ jobs:
             echo "FAIL: raw syscall literal(s) in code — spell the peer's SYS_* name or call the wrapper:"
             echo "$hits"; exit 1
           fi
-          vars=$(grep -rnE '^var _?[A-Z_]*SYS_' src | grep -vE 'src/ipc\.cyr:[0-9]+:var (_SYS_(SOCKET|CONNECT|ACCEPT|BIND|LISTEN|SHUTDOWN) = (41|42|43|49|50|48)|_IPC_SYS_SENDTO = (44|206));$' || true)
+          vars=$(grep -rnE '^(var|const) _?[A-Z_]*SYS_' src | grep -vE 'src/ipc\.cyr:[0-9]+:var _SYS_SHUTDOWN = 48;$' || true)
           if [ -n "$vars" ]; then
-            echo "FAIL: syscall number declared in arch-neutral code (only src/ipc.cyr's routed rows and per-arch sendto are allowed):"
+            echo "FAIL: syscall number declared in arch-neutral code (only src/ipc.cyr's _SYS_SHUTDOWN is allowed):"
             echo "$vars"; exit 1
           fi
           echo "no raw syscall literals; no stray SYS_ declarations"
 
-      - name: Cross-build gate (aarch64, agnos)
+      - name: Cross-build gate (aarch64, riscv64, agnos)
         # Build-only, and cheap: a `duplicate symbol 'SYS_…' redefined` or
         # raw-syscall diagnostic is what a stray x86_64 number looks like at
-        # build time when it looks like anything at all. aarch64 binaries
-        # also RUN, in the aarch64-qemu job below — that is what caught the
-        # 2.7.3 defects. agnos has no runner, so its column proves linking
+        # build time when it looks like anything at all. aarch64 and riscv64
+        # binaries also RUN, in the qemu-user job below — that is what caught
+        # the 2.7.3 defects. agnos has no runner, so its column proves linking
         # only; the backends and patra-queue suites joined it at 2.12.2.
         run: |
           set -e
           fail=0
-          for target in aarch64 agnos; do
-            for entry in src/main.cyr tests/test_core.tcyr tests/test_backends.tcyr tests/test_patra_queue.tcyr tests/test_relay_bundle.tcyr; do
+          for target in aarch64 riscv64 agnos; do
+            for entry in src/main.cyr tests/test_core.tcyr tests/test_backends.tcyr tests/test_patra_queue.tcyr tests/test_relay_bundle.tcyr tests/test_crew.tcyr; do
               out=$(cyrius build --$target --no-deps "$entry" build/${target}_probe 2>&1) || { echo "FAIL: $target cross-build of $entry"; echo "$out"; fail=1; continue; }
               if echo "$out" | grep -qE "duplicate symbol 'SYS_|redefined with conflicting value|raw syscall|undefined function"; then
                 echo "FAIL: $target cross-build of $entry emitted a syscall/symbol diagnostic:"
@@ -150,6 +152,7 @@ jobs:
           done
           [ $fail -eq 0 ] || exit 1
           xxd -l 20 build/aarch64_probe | grep -q "b700" && echo "e_machine = AArch64"
+          xxd -l 20 build/riscv64_probe | grep -q "f300" && echo "e_machine = RISC-V"
 
       - name: Core tests
         run: ./build/majra
@@ -173,11 +176,28 @@ jobs:
           cyrius build --no-deps tests/test_patra_queue.tcyr build/test_patra_queue
           ./build/test_patra_queue
 
-      - name: Relay bundle
-        # dist/majra-relay.cyr itself, not src/: current, nothing undefined on
-        # any target, and its suite. The other two targets run in the
-        # aarch64-qemu and windows-wine jobs, against this one's output.
+      - name: Relay and crew bundles
+        # dist/majra-relay.cyr and dist/majra-crew.cyr themselves, not src/:
+        # current, nothing undefined on any target, and their suites. The other
+        # targets run in the qemu-user and windows-wine jobs, against this
+        # one's output.
         run: sh tests/relay-targets.sh x86_64
+
+      - name: Suites, built three other ways
+        # CYRIUS_POISON=1: a freed block waits filled before it is used again, so
+        # a use after free or a write past a block ends the program.
+        # CYRIUS_BOUNDS=1: subscripts of typed arrays are checked.
+        # CYRIUS_RELEASE=1: the optimized build, which a consumer may ship.
+        run: |
+          set -e
+          for way in CYRIUS_POISON=1 CYRIUS_BOUNDS=1 CYRIUS_RELEASE=1; do
+            for entry in src/main.cyr tests/test_core.tcyr tests/test_backends.tcyr tests/test_patra_queue.tcyr tests/test_relay_bundle.tcyr tests/test_crew.tcyr; do
+              env $way cyrius build --no-deps "$entry" build/other > build/other.blog 2>&1 || { cat build/other.blog; exit 1; }
+              ./build/other > build/other.out 2>&1 || { echo "FAIL: $entry with $way"; grep -a FAIL build/other.out; tail -5 build/other.out; exit 1; }
+              echo "  $way $entry: $(grep -aE '^[0-9]+ passed' build/other.out)"
+            done
+          done
+          cyrius fuzz --poison
 
       - name: Fuzz
         run: |
@@ -204,37 +224,34 @@ jobs:
           ./build/pubsub_tiers
 
       - name: dist bundles are up-to-date
-        # Five profile bundles need to stay in sync with src/:
+        # Six profile bundles need to stay in sync with src/:
         #   majra.cyr           — core engine (default [lib])
         #   majra-signed.cyr    — core + signed_envelope ([lib.signed])
         #   majra-admin.cyr     — core + admin endpoint ([lib.admin])
         #   majra-backends.cyr  — everything ([lib.backends])
-        #   majra-relay.cyr     — the relay alone, Windows too ([lib.relay])
-        # Each `cyrius distlib <profile>` reads the matching
-        # [lib.<profile>] section in cyrius.cyml. Self-compile check
-        # warns about stdlib symbols (consumers supply their own
-        # stdlib) — bundle still emitted; we only fail on a stale
-        # diff. Mirrors libro DEPS-PATTERN.md.
+        #   majra-relay.cyr     — the relay alone ([lib.relay])
+        #   majra-crew.cyr      — the crew alone ([lib.crew])
+        # `cyrius distlib --all` reads the [lib.<profile>] sections in
+        # cyrius.cyml, and compiles each bundle alone for every target to
+        # derive its .deps sidecar; the diff covers both files of each.
         run: |
-          cyrius distlib          || true
-          cyrius distlib signed   || true
-          cyrius distlib admin    || true
-          cyrius distlib backends || true
-          cyrius distlib relay    || true
-          fail=0
-          for bundle in dist/majra.cyr dist/majra-signed.cyr dist/majra-admin.cyr dist/majra-backends.cyr dist/majra-relay.cyr; do
-            test -s "$bundle" || { echo "FAIL: $bundle not produced"; fail=1; continue; }
-            if ! git diff --exit-code "$bundle"; then
-              echo "FAIL: $bundle is stale. Run 'cyrius distlib [<profile>]' and commit."
-              fail=1
-            fi
+          set -e
+          cyrius distlib --all
+          for bundle in majra majra-signed majra-admin majra-backends majra-relay majra-crew; do
+            test -s "dist/$bundle.cyr" && test -s "dist/$bundle.deps" || { echo "FAIL: dist/$bundle not produced"; exit 1; }
           done
-          [ $fail -eq 0 ] || exit 1
-          echo "all 5 dist bundles match src/"
+          git diff --exit-code dist/ || { echo "FAIL: dist/ is stale. Run 'cyrius distlib --all' and commit."; exit 1; }
+          echo "all 6 dist bundles and sidecars match src/"
 
-  aarch64-qemu:
-    name: aarch64 under qemu-user
+  qemu-user:
+    name: ${{ matrix.arch }} under qemu-user
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64, riscv64]
+    env:
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
 
@@ -247,7 +264,7 @@ jobs:
             CYRIUS_VERSION="$CYRIUS_VERSION" sh
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
-      - name: Install qemu-aarch64 (11.1.3, pinned)
+      - name: Install qemu-user (11.1.3, pinned)
         # Not the runner's apt qemu-user: Ubuntu 24.04 ships 8.2.2, whose
         # page_check_range races another thread's munmap and fails a valid
         # read/write with EFAULT (qemu e03b7dac65, first in 11.1.0). Debian's
@@ -265,24 +282,24 @@ jobs:
             rm -f "$deb"
           done
           [ -f "$deb" ] || { echo "::error::could not fetch $QEMU_DEB with sha256 $QEMU_SHA256"; exit 1; }
-          dpkg-deb --fsys-tarfile "$deb" | tar -x -C "$RUNNER_TEMP" ./usr/bin/qemu-aarch64
-          sudo install -m 0755 "$RUNNER_TEMP/usr/bin/qemu-aarch64" /usr/local/bin/qemu-aarch64
-          # The loop below calls bare `qemu-aarch64`: fail here if PATH finds any other.
-          [ "$(command -v qemu-aarch64)" = /usr/local/bin/qemu-aarch64 ]
-          qemu-aarch64 --version | head -1 | tee /dev/stderr | grep -q "version 11\.1\.3 "
+          dpkg-deb --fsys-tarfile "$deb" | tar -x -C "$RUNNER_TEMP" "./usr/bin/qemu-$ARCH"
+          sudo install -m 0755 "$RUNNER_TEMP/usr/bin/qemu-$ARCH" "/usr/local/bin/qemu-$ARCH"
+          # The loop below calls bare `qemu-$ARCH`: fail here if PATH finds any other.
+          [ "$(command -v "qemu-$ARCH")" = "/usr/local/bin/qemu-$ARCH" ]
+          "qemu-$ARCH" --version | head -1 | tee /dev/stderr | grep -q "version 11\.1\.3 "
 
       - name: Resolve deps
-        # Same snapshot serves both arches — `--aarch64` picks the peer
-        # stdlib and the emitter. See build-and-test "Resolve dependencies".
+        # Same snapshot serves every arch — `--aarch64` / `--riscv64` picks the
+        # peer stdlib and the emitter. See build-and-test "Resolve dependencies".
         run: |
           cyrius lib sync --full
           cyrius deps
 
-      - name: Suites under qemu-aarch64, looped
+      - name: Suites under qemu-user, looped
         # cyrius's aarch64 backend passes every syscall number outside its
         # ESYSXLAT table through verbatim, so a stray x86_64 number is a
         # different, valid syscall — two of 2.7.3's three built without a
-        # warning. Only running catches that class. Looped because a single
+        # warning. On riscv64 it is -38. Only running catches that class. Looped because a single
         # green run hid 2.7.3's ~7 % barrier crash. SEQUENTIAL: the suites
         # use fixed /tmp paths and concurrent copies clobber each other.
         run: |
@@ -292,36 +309,36 @@ jobs:
           fail=0
           for pair in src/main.cyr:majra tests/test_core.tcyr:test_core tests/test_backends.tcyr:test_backends tests/test_patra_queue.tcyr:test_patra_queue; do
             entry=${pair%%:*}; name=${pair##*:}
-            cyrius build --aarch64 --no-deps "$entry" "build/${name}_aarch64"
+            cyrius build "--$ARCH" --no-deps "$entry" "build/${name}_$ARCH"
             bad=0
             for i in $(seq $LOOPS); do
-              qemu-aarch64 "./build/${name}_aarch64" > "build/${name}_aarch64.log" 2>&1 || {
+              "qemu-$ARCH" "./build/${name}_$ARCH" > "build/${name}_$ARCH.log" 2>&1 || {
                 rc=$?; bad=$((bad + 1))
                 echo "::error::$name run $i/$LOOPS exited $rc (139 = SIGSEGV)"
-                tail -20 "build/${name}_aarch64.log"
+                tail -20 "build/${name}_$ARCH.log"
               }
             done
-            echo "  $name: $((LOOPS - bad)) / $LOOPS clean — $(grep -E '[0-9]+ passed' "build/${name}_aarch64.log" | tail -1)"
+            echo "  $name: $((LOOPS - bad)) / $LOOPS clean — $(grep -E '[0-9]+ passed' "build/${name}_$ARCH.log" | tail -1)"
             [ $bad -eq 0 ] || fail=1
           done
           [ $fail -eq 0 ] || exit 1
 
-      - name: Relay bundle under qemu-aarch64, looped
-        run: LOOPS=25 sh tests/relay-targets.sh aarch64
+      - name: Relay and crew bundles under qemu-user, looped
+        run: LOOPS=25 sh tests/relay-targets.sh "$ARCH"
 
-      - name: Fuzz + examples under qemu-aarch64
+      - name: Fuzz + examples under qemu-user
         run: |
           set -e
           for f in fuzz/*.fcyr; do
             name=$(basename "$f" .fcyr)
-            cyrius build --aarch64 --no-deps "$f" "build/${name}_aarch64"
-            timeout 60 qemu-aarch64 "./build/${name}_aarch64" 500 || { echo "FUZZ CRASH: $name"; exit 1; }
+            cyrius build "--$ARCH" --no-deps "$f" "build/${name}_$ARCH"
+            timeout 60 "qemu-$ARCH" "./build/${name}_$ARCH" 500 || { echo "FUZZ CRASH: $name"; exit 1; }
             echo "  $name: ok"
           done
           for f in examples/managed_queue.cyr examples/pubsub_tiers.cyr; do
             name=$(basename "$f" .cyr)
-            cyrius build --aarch64 --no-deps "$f" "build/${name}_aarch64"
-            qemu-aarch64 "./build/${name}_aarch64"
+            cyrius build "--$ARCH" --no-deps "$f" "build/${name}_$ARCH"
+            "qemu-$ARCH" "./build/${name}_$ARCH"
           done
 
   windows-wine:
@@ -355,8 +372,8 @@ jobs:
           cyrius lib sync --full
           cyrius deps
 
-      - name: Relay bundle under wine, looped
-        # Its output must be the x86_64 one, byte for byte.
+      - name: Relay and crew bundles under wine, looped
+        # Their output must be the x86_64 one, byte for byte.
         run: LOOPS=25 sh tests/relay-targets.sh windows
 
       - name: Every suite, fuzz harness and example under wine

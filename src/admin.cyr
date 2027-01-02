@@ -59,8 +59,10 @@ var ADMIN_TRACKER_BASIC = 1;
 # no longer get this wrong, and majra_admin_new_ex's explicit kind is now only
 # a fallback for a tracker majra did not build.
 
+# Returns 0 when no memory is left, as majra_admin_new_ex does.
 fn majra_admin_new(fleet_tracker, ratelimiter) {
     var a = fl_alloc(48);
+    if (a == 0) { return 0; }
     store64(a, fleet_tracker);
     store64(a + 8, ratelimiter);
     store64(a + 16, _admin_detect_kind(fleet_tracker));
@@ -94,6 +96,7 @@ fn _admin_detect_kind(t) {
 # incorrect explicit kind cannot reintroduce the out-of-bounds read.
 fn majra_admin_new_ex(fleet_tracker, tracker_kind, ratelimiter) {
     var a = fl_alloc(48);
+    if (a == 0) { return 0; }
     store64(a, fleet_tracker);
     store64(a + 8, ratelimiter);
     var detected = hb_tracker_kind(fleet_tracker);
@@ -109,6 +112,12 @@ fn majra_admin_tracker_kind(a) { return load64(a + 16); }
 
 fn majra_admin_fleet_tracker(a) { return load64(a); }
 fn majra_admin_ratelimiter(a)   { return load64(a + 8); }
+
+# The body of an answer that there was no memory to work out.
+fn _admin_no_memory() {
+    var body = "{\"error\":\"out of memory\"}";
+    ret2(body, strlen(body));
+}
 
 # Build a JSON response body for fleet stats. Returns {ptr, len} via ret2.
 # Uses chb_fleet_stats when a concurrent tracker is attached; the stats
@@ -128,6 +137,7 @@ fn _admin_fleet_json(a, al) {
         ret2(basic, strlen(basic));
     }
     var s = chb_fleet_stats(t);
+    if (s == 0) { return _admin_no_memory(); }
     var sb = str_builder_new_a(al);
     str_builder_add_cstr_a(al, sb, "{\"total\":");
     str_builder_add_int_a(al, sb, load64(s));
@@ -183,6 +193,7 @@ fn _admin_ratelimit_json(a, key, al) {
         ratelimit_stats_free(ks);
     } else {
         var gs = ratelimit_stats(rl);
+        if (gs == 0) { return _admin_no_memory(); }
         str_builder_add_cstr_a(al, sb, "{\"scope\":\"global\",\"allowed\":");
         str_builder_add_int_a(al, sb, load64(gs));
         str_builder_add_cstr_a(al, sb, ",\"rejected\":");
@@ -310,15 +321,13 @@ fn _admin_handle(ctx, cfd, buf, blen, al) {
         return 0;
     }
     if (streq(route, "/fleet") == 1) {
-        var body = _admin_fleet_json(ctx, al);
-        var body_len = rethi();
+        var body, body_len = _admin_fleet_json(ctx, al);
         sandhi_server_send_response_a(al, cfd, HTTP_OK, "OK", "application/json", body, body_len, 0);
         return 0;
     }
     if (streq(route, "/ratelimit") == 1) {
         var key = sandhi_server_get_param_a(al, path, "key");
-        var body = _admin_ratelimit_json(ctx, key, al);
-        var body_len = rethi();
+        var body, body_len = _admin_ratelimit_json(ctx, key, al);
         sandhi_server_send_response_a(al, cfd, HTTP_OK, "OK", "application/json", body, body_len, 0);
         return 0;
     }

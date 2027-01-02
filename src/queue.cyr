@@ -40,10 +40,11 @@ fn job_state_name(s) {
 #   offset 32: job_key (i64) — Str ptr for ManagedQueue lookup (or 0); a job
 #                              key block (see _next_job_key), freed with the item
 
+# Returns 0 when no memory is left.
 fn queue_item_new(priority, payload) {
     var item = fl_alloc(40);
-    var hi = uuid_generate();
-    var lo = rethi();
+    if (item == 0) { return 0; }
+    var hi, lo = uuid_generate();
     store64(item, hi);
     store64(item + 8, lo);
     store64(item + 16, priority);
@@ -108,8 +109,10 @@ fn queue_item_key(item) { return load64(item + 32); }
 # and which is why swap-with-last (the other obvious O(1) trick) is not an
 # option here.
 
+# Returns 0 when no memory is left, like the two queues built on it.
 fn pq_new() {
     var pq = fl_alloc(88);
+    if (pq == 0) { return 0; }
     var i = 0;
     while (i < NUM_PRIORITIES) {
         store64(pq + i * 8, vec_new());
@@ -140,6 +143,7 @@ fn pq_enqueue(pq, item) {
     var tier = load64(pq + pri * 8);
     vec_push(tier, item);
     store64(pq + 40, load64(pq + 40) + 1);
+    return 0;
 }
 
 # Reclaim the consumed prefix of a tier.
@@ -209,10 +213,19 @@ fn pq_is_empty(pq) { return load64(pq + 40) == 0; }
 
 fn cpq_new() {
     var cpq = fl_alloc(32);
-    store64(cpq, pq_new());
+    if (cpq == 0) { return 0; }
+    var pq = pq_new();
+    var total = counter_new();
+    if (pq == 0 || total == 0) {
+        fl_free(pq);
+        counter_free(total);
+        fl_free(cpq);
+        return 0;
+    }
+    store64(cpq, pq);
     store64(cpq + 8, mutex_new());
     store64(cpq + 16, 0);
-    store64(cpq + 24, counter_new());
+    store64(cpq + 24, total);
     return cpq;
 }
 
@@ -232,6 +245,7 @@ fn cpq_enqueue(cpq, item) {
     # enqueue, and nothing on the ManagedQueue path ever waits here, so every
     # mq_enqueue paid a syscall that woke nobody.
     if (waiters != 0) { _majra_wake_one(cpq + 16); }
+    return 0;
 }
 
 fn cpq_dequeue(cpq) {
@@ -307,7 +321,16 @@ fn cpq_len(cpq) {
 
 fn mq_new(name, max_concurrent) {
     var mq = fl_alloc(64);
-    store64(mq, cpq_new());
+    if (mq == 0) { return 0; }
+    var total = counter_new();
+    var cpq = 0;
+    if (total != 0) { cpq = cpq_new(); }
+    if (cpq == 0) {
+        counter_free(total);
+        fl_free(mq);
+        return 0;
+    }
+    store64(mq, cpq);
     # map_new_str: keys are job-key Strs (_next_job_key), hashed by content.
     # map_new()'s cstr hash would walk the Str header's bytes as chars and
     # collide (~3%); cyrius 5.4.14 added map_new_str for exactly this. See
@@ -318,12 +341,13 @@ fn mq_new(name, max_concurrent) {
     store64(mq + 32, 0);
     store64(mq + 40, max_concurrent);
     store64(mq + 48, 0);
-    store64(mq + 56, counter_new());
+    store64(mq + 56, total);
     return mq;
 }
 
 fn mq_with_metrics(mq, metrics_vt) {
     store64(mq + 48, metrics_vt);
+    return 0;
 }
 
 # Sequential job ID counter, shared by EVERY ManagedQueue in the process.
@@ -348,6 +372,7 @@ var _mq_next_job_id = 1;
 fn _next_job_key() {
     var id = atomic_fetch_add(&_mq_next_job_id, 1);
     var key = fl_alloc(40);
+    if (key == 0) { return 0; }
     var len = fmt_int_buf(id, key + 16);
     store64(key, key + 16);
     store64(key + 8, len);
@@ -367,13 +392,20 @@ fn _mq_lookup(jobs, item) {
 # thread-safe since cyrius 6.5.19 (cyrius-quirks.md archive #8). Through 6.5.18
 # the lock had to cover the allocations too, or two enqueues could be handed
 # the same block — measured 788-796 of 800 jobs surviving (CHANGELOG 2.5.3).
+#
+# Returns the job's QueueItem, or 0 when no memory is left: nothing is enqueued.
 fn mq_enqueue(mq, priority, payload) {
     var item = queue_item_new(priority, payload);
     var key = _next_job_key();
+    var mi = fl_alloc(72);
+    if (item == 0 || key == 0 || mi == 0) {
+        fl_free(mi);
+        fl_free(key);
+        fl_free(item);
+        return 0;
+    }
     store64(item + 32, key);
 
-    # Create managed item
-    var mi = fl_alloc(72);
     store64(mi, load64(item));
     store64(mi + 8, load64(item + 8));
     store64(mi + 16, priority);

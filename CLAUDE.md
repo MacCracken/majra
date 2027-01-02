@@ -37,7 +37,7 @@ cyrius lib sync --full                                 # copy full version-pinne
 cyrius deps                                            # write cyrius.lock; run AFTER lib sync (majra declares no git deps — this resolves nothing, but it is what the lockfile gate verifies)
 cyrius build --no-deps src/main.cyr build/majra && ./build/majra        # build + core tests
 cyrius build --no-deps tests/test_backends.tcyr build/test_backends && ./build/test_backends
-cyrius distlib && cyrius distlib signed && cyrius distlib admin && cyrius distlib backends && cyrius distlib relay  # regenerate 5 dist bundles
+cyrius distlib --all                                     # regenerate the six dist bundles
 sh tests/relay-targets.sh                              # the relay bundle on x86_64, aarch64 (qemu) and Windows (wine)
 sh tests/windows.sh [ssh-host]                         # every suite on Windows: under wine, or on a real machine
 cyrius audit                                           # project sweep: fmt, lint, docs, tests, bench
@@ -71,7 +71,7 @@ Full test matrix + soak + fuzz + bench commands in [`docs/guides/testing.md`](do
 - **Numbers don't lie.** Benchmark before claiming perf. Test before claiming correctness. `0 failed` or it didn't pass.
 - **`fl_alloc` for structs, `alloc` for hashmaps.** Freelist supports individual free; bump allocator is for long-lived collections.
 - **Reach for globals if the compiler clobbers a local on a deep call chain.** Last seen under cc5 5.10.x, not re-observed in majra on cyrius 6.x — the diagnosis recipe is in [`docs/development/cyrius-quirks.md`](docs/development/cyrius-quirks.md) §1.
-- **The dist bundles ARE the distribution contract.** Five `cyrius distlib` profiles — every tagged release commits all five. CI's freshness gate fails on stale diff.
+- **The dist bundles ARE the distribution contract.** Six `cyrius distlib` profiles — every tagged release commits all six. CI's freshness gate fails on stale diff.
 
 ## Rules (Hard Constraints)
 
@@ -79,7 +79,7 @@ Full test matrix + soak + fuzz + bench commands in [`docs/guides/testing.md`](do
 - **Do not commit or push** — the user handles all git operations (commit, push, tag)
 - **NEVER use `gh` CLI** — use `curl` against the GitHub API if needed
 - **Do not hardcode the Cyrius version in CI YAML** — the `cyrius = "..."` field in `cyrius.cyml` is the single source of truth. CI reads it dynamically.
-- **Do not forget to regenerate `dist/`** after any `src/` change — all five profile bundles must move together.
+- **Do not forget to regenerate `dist/`** after any `src/` change — all six profile bundles must move together.
 - **Do not add a module to `[lib.relay]` that the relay does not use.** It is the small bundle.
 - **Every bundle runs on Windows.** Threads park through `_majra_wait` / `_majra_wake_one` / `_majra_wake_all` (`src/counter.cyr`), and TCP goes through `lib/net.cyr`: never `SYS_FUTEX` or a raw socket number elsewhere. `sh tests/windows.sh` checks it.
 - **Do not add dependencies beyond the Cyrius toolchain.** Crypto goes through sigil, which is itself a folded stdlib module since the 6.5.x line — majra declares zero git deps. **Do not add a `[deps.<name>]` block for anything the snapshot already ships**: `distlib` reclassifies it out of the stdlib leaves and silently drops it from the `.deps` sidecars.
@@ -93,7 +93,7 @@ Full test matrix + soak + fuzz + bench commands in [`docs/guides/testing.md`](do
 
 Run this pass before tagging `X.Y.0` or `X.0.0` — ship the result as the last patch of the current minor (e.g. `2.4.5` before `2.5.0`).
 
-1. **Cleanliness** — `cyrius build`, `cyrius lint`, `cyrius fmt --check`, `cyrius vet`; all five test suites + fuzz + benches clean.
+1. **Cleanliness** — `cyrius build`, `cyrius lint`, `cyrius fmt --check`, `cyrius vet`; all six test suites + fuzz + benches clean.
 2. **Benchmark baseline** — `cyrius bench`; archive the CSV row in `bench-history.csv` for comparison.
 3. **Internal deep review** — module-by-module walk for gaps, missed guards, ABI leaks, silently-ignored errors, off-by-ones, dead code.
 4. **External research** — domain completeness against current state-of-the-art (RFC drift, new CVE classes for the protocol surfaces we ship: RESP, PostgreSQL wire, WebSocket, HTTP, AES-GCM, Ed25519).
@@ -101,7 +101,7 @@ Run this pass before tagging `X.Y.0` or `X.0.0` — ship the result as the last 
 6. **Additional tests / benchmarks** from review + audit findings.
 7. **Post-review benchmarks** — prove the wins against the step-2 baseline.
 8. **Doc audit** — refresh `docs/development/state.md`, run the [`docs/doc-health.md`](docs/doc-health.md) sweep, add an architecture note for any quirk surfaced, file an ADR for any decision the cycle earned.
-9. **Bundle freshness** — regenerate all five dist bundles; CI gate stays green.
+9. **Bundle freshness** — regenerate all six dist bundles; CI gate stays green.
 10. **Repeat if heavy** — keep drilling until the pass is genuinely clean, not just "no errors."
 
 ### Development Loop (continuous, between hardening passes)
@@ -111,7 +111,7 @@ Run this pass before tagging `X.Y.0` or `X.0.0` — ship the result as the last 
 3. Lint + format: `cyrius fmt --check`, `cyrius lint`.
 4. Benchmark additions for new code; `cyrius bench` for regression check.
 5. Policy: `cyrius deny src/main.cyr` if touching syscall / network / fs surfaces.
-6. Regenerate all five dist bundles if `src/` changed.
+6. Regenerate all six dist bundles if `src/` changed.
 7. Docs: `CHANGELOG.md` stanza, `docs/development/state.md` refresh, [`docs/doc-health.md`](docs/doc-health.md) row touch, and **delete** any [`roadmap.md`](docs/development/roadmap.md) item this work shipped.
 8. Version sync: `VERSION` is the source of truth; `cyrius.cyml` reads it via `${file:VERSION}`.
 
@@ -119,11 +119,11 @@ Run this pass before tagging `X.Y.0` or `X.0.0` — ship the result as the last 
 
 Subset of P(-1) — same shape, lighter touch:
 
-1. Full test suite — `0 failed` across all 5 suites + fuzz.
+1. Full test suite — `0 failed` across all six suites + fuzz.
 2. Benchmark vs prior closeout — flag regressions > 10%.
 3. Cleanup sweep — stale comments, dead `#ifdef` branches, unused includes.
 4. Doc sync — CHANGELOG stanza, state.md refresh, doc-health.md sweep, and prune shipped items out of roadmap.md (it is forward-facing; shipped work belongs only in the CHANGELOG).
-5. Bundle regen — all five `cyrius distlib` profiles.
+5. Bundle regen — all six `cyrius distlib` profiles.
 6. Version verify — `VERSION`, `cyrius.cyml`, CHANGELOG header, intended git tag all match.
 7. Clean build — `rm -rf build lib && cyrius lib sync --full && cyrius deps && cyrius build --no-deps src/main.cyr build/majra` passes from cold.
 
@@ -143,7 +143,7 @@ modules = ["dist/majra.cyr"]           # core engine, no crypto
 # modules = ["dist/majra-relay.cyr"]     the relay alone
 ```
 
-Every tagged release MUST ship all five bundles. A consumer pinning a profile that's missing or stale breaks at `cyrius deps` time. CI's distribution-freshness gate enforces this on every push.
+Every tagged release MUST ship all six bundles. A consumer pinning a profile that's missing or stale breaks at `cyrius deps` time. CI's distribution-freshness gate enforces this on every push.
 
 ### CI / Release shape
 
@@ -151,8 +151,8 @@ Every tagged release MUST ship all five bundles. A consumer pinning a profile th
 - **Versioned toolchain layout** in CI: `~/.cyrius/versions/<V>/{bin,lib}` with `~/.cyrius/{bin,lib}` symlinking active. Required by cc5 5.10.9+ for arch-peer include resolution.
 - **`cyrius deps` runs before any build/test step.** With `cyrius.lock` committed, `cyrius deps --verify` enforces hash match.
 - **Manifest completeness gate**: every `include "src/<file>.cyr"` in `src/main.cyr` must appear under `[lib] modules` in `cyrius.cyml`.
-- **Distribution freshness gate**: all five `cyrius distlib` invocations run; CI fails on `git diff dist/` non-empty.
-- **Cross-arch lanes**: the five suites cross-build for aarch64 and agnos, and the aarch64 builds run under `qemu-user`, looped. agnos has no runner — its column proves linking only. The five suites, the fuzz harnesses and the examples run on Windows under wine, the suites looped; the relay bundle's must print what x86_64 prints. Before a release they run on a real Windows machine too, by hand (`sh tests/windows.sh <ssh-host>`).
+- **Distribution freshness gate**: all six `cyrius distlib` invocations run; CI fails on `git diff dist/` non-empty.
+- **Cross-arch lanes**: the six suites cross-build for aarch64, riscv64 and agnos, and the aarch64 and riscv64 builds run under `qemu-user`, looped. agnos has no runner — its column proves linking only. The six suites, the fuzz harnesses and the examples run on Windows under wine, the suites looped; the relay bundle's must print what x86_64 prints. Before a release they run on a real Windows machine too, by hand (`sh tests/windows.sh <ssh-host>`).
 - **Release tag pattern**: `v[0-9]+.[0-9]+.[0-9]+` or `[0-9]+.[0-9]+.[0-9]+` (semver shape enforced post-trigger).
 - **Version gate**: release asserts `VERSION == git tag` before building.
 - **Docs gate**: CI verifies `VERSION` appears as `[x.y.z]` heading in `CHANGELOG.md`.

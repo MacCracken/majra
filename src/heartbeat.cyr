@@ -19,16 +19,15 @@ var DEFAULT_OFFLINE_NS = 90000000000;
 #   offset  8: offline_after_ns (i64)
 #   offset 16: eviction_cycles  (i64) — 0 = no eviction
 
+# Each `_new` here, and each call that hands out a block, returns 0 when no memory
+# is left.
 fn heartbeat_config_default() {
-    var cfg = fl_alloc(24);
-    store64(cfg, DEFAULT_SUSPECT_NS);
-    store64(cfg + 8, DEFAULT_OFFLINE_NS);
-    store64(cfg + 16, 0);
-    return cfg;
+    return heartbeat_config_new(DEFAULT_SUSPECT_NS, DEFAULT_OFFLINE_NS, 0);
 }
 
 fn heartbeat_config_new(suspect_ns, offline_ns, eviction_cycles) {
     var cfg = fl_alloc(24);
+    if (cfg == 0) { return 0; }
     store64(cfg, suspect_ns);
     store64(cfg + 8, offline_ns);
     store64(cfg + 16, eviction_cycles);
@@ -70,6 +69,7 @@ fn status_name(s) {
 
 fn _node_state_new(metadata, id) {
     var ns = fl_alloc(56);
+    if (ns == 0) { return 0; }
     store64(ns, STATUS_ONLINE);
     store64(ns + 8, time_now_ns());
     store64(ns + 16, metadata);
@@ -84,6 +84,7 @@ fn _node_state_new(metadata, id) {
 fn _hb_id_own(id) {
     var n = strlen(id);
     var p = fl_alloc(n + 1);
+    if (p == 0) { return 0; }
     memcpy(p, id, n);
     store8(p + n, 0);
     return p;
@@ -91,8 +92,10 @@ fn _hb_id_own(id) {
 
 # Insert `ns` for `id`, or refresh the existing node in place. Refreshing in
 # place keeps the owned key (map_set would overwrite the stored key pointer
-# with the caller's borrowed one) and keeps hb_get pointers valid. Returns 0.
+# with the caller's borrowed one) and keeps hb_get pointers valid. Returns 0, or
+# -1 when no memory is left: `ns` is given back, and a known node stays as it was.
 fn _hb_put(nodes, id, ns) {
+    if (ns == 0) { return 0 - 1; }
     var prev = map_get(nodes, id);
     if (prev != 0) {
         memcpy(prev, ns, 48);
@@ -100,6 +103,10 @@ fn _hb_put(nodes, id, ns) {
         return 0;
     }
     var k = _hb_id_own(id);
+    if (k == 0) {
+        fl_free(ns);
+        return 0 - 1;
+    }
     store64(ns + 48, k);
     map_set(nodes, k, ns);
     return 0;
@@ -124,6 +131,7 @@ fn _hb_remove(nodes, id) {
 
 fn gpu_telemetry_new(util_x100, mem_used, mem_total, temp_x100) {
     var g = fl_alloc(32);
+    if (g == 0) { return 0; }
     store64(g, util_x100);
     store64(g + 8, mem_used);
     store64(g + 16, mem_total);
@@ -166,6 +174,7 @@ var HB_KIND_CONCURRENT = 0x6D616A48425F3032;
 # zeroed block will not collide with either.
 fn hb_tracker_new(cfg) {
     var ht = fl_alloc(24);
+    if (ht == 0) { return 0; }
     store64(ht, HB_KIND_BASIC);
     store64(ht + 8, map_new());
     store64(ht + 16, cfg);
@@ -182,9 +191,9 @@ fn hb_tracker_kind(t) {
     return 0;
 }
 
+# Returns 0, or -1 when no memory is left to remember a new node.
 fn hb_register(ht, id, metadata) {
-    _hb_put(load64(ht + 8), id, _node_state_new(metadata, id));
-    return 0;
+    return _hb_put(load64(ht + 8), id, _node_state_new(metadata, id));
 }
 
 fn hb_heartbeat(ht, id) {
@@ -232,11 +241,19 @@ fn hb_transitions_free(transitions) {
 # Sweep all nodes, return vec of (id_str, new_status) pairs for transitions.
 # Each pair is stored as a 16-byte struct: { id_ptr, status }.
 # Release it with hb_transitions_free.
+#
+# A transition that there is no memory to report does not happen: the node keeps
+# its status, and the next sweep finds it again. 0, and nothing swept, when there
+# is none for the list.
 fn hb_update_statuses(ht) {
-    var nodes = load64(ht + 8);
-    var cfg = load64(ht + 16);
+    return _hb_sweep(load64(ht + 8), load64(ht + 16));
+}
+
+# The sweep of both trackers. The concurrent one calls it under its mutex.
+fn _hb_sweep(nodes, cfg) {
     var now = time_now_ns();
     var transitions = _majra_vec_new();
+    if (transitions == 0) { return 0; }
 
     # Walks the hashmap slot array directly. map_keys builds a vec from the
     # BUMP allocator on every call and this runs on every sweep, twice — the
@@ -261,12 +278,14 @@ fn hb_update_statuses(ht) {
             }
 
             if (new_status != prev) {
-                store64(ns, new_status);
                 # Store transition as pair: push id then status
                 var pair = fl_alloc(16);
-                store64(pair, id);
-                store64(pair + 8, new_status);
-                _majra_vec_push(transitions, pair);
+                if (pair != 0) {
+                    store64(pair, id);
+                    store64(pair + 8, new_status);
+                    if (_majra_vec_push(transitions, pair) == 0) { store64(ns, new_status); }
+                    else { fl_free(pair); }
+                }
             }
         }
         i = i + 1;
@@ -287,7 +306,8 @@ fn hb_update_statuses(ht) {
             var ep2 = entries + i * 24;
             if (load64(ep2 + 16) == 1) {
                 var ns2 = load64(ep2 + 8);
-                if (load64(ns2 + 32) >= eviction_cycles && nev < nlive) {
+                # Offline, and reported so: see the transition no memory was left for.
+                if (load64(ns2 + 32) >= eviction_cycles && load64(ns2) == STATUS_OFFLINE && nev < nlive) {
                     store64(to_evict + nev * 8, load64(ep2));
                     nev = nev + 1;
                 }
@@ -326,9 +346,16 @@ fn hb_is_empty(ht) {
 #
 # The list is the caller's: release it with majra_list_free (2.11.0 — it was a
 # bump vec nothing could free). Its elements are the node ids as registered.
+#
+# 0 when no memory is left, for a list that would lack a node too.
 fn hb_list_by_status(ht, status) {
-    var nodes = load64(ht + 8);
+    return _hb_list(load64(ht + 8), status);
+}
+
+# The list of both trackers. The concurrent one calls it under its mutex.
+fn _hb_list(nodes, status) {
     var result = _majra_vec_new();
+    if (result == 0) { return 0; }
     var entries = map_entries(nodes);
     var cap = map_cap(nodes);
     var i = 0;
@@ -336,7 +363,10 @@ fn hb_list_by_status(ht, status) {
         var ep = entries + i * 24;
         if (load64(ep + 16) == 1) {
             if (load64(load64(ep + 8)) == status) {
-                _majra_vec_push(result, load64(load64(ep + 8) + 40));
+                if (_majra_vec_push(result, load64(load64(ep + 8) + 40)) != 0) {
+                    _majra_vec_free(result);
+                    return 0;
+                }
             }
         }
         i = i + 1;
@@ -358,6 +388,7 @@ fn hb_online(ht) {
 #   offset 24: mutex (i64)
 fn chb_tracker_new(cfg) {
     var cht = fl_alloc(32);
+    if (cht == 0) { return 0; }
     store64(cht, HB_KIND_CONCURRENT);
     store64(cht + 8, map_new());
     store64(cht + 16, cfg);
@@ -365,6 +396,7 @@ fn chb_tracker_new(cfg) {
     return cht;
 }
 
+# Returns 0, or -1 when no memory is left to remember a new node.
 fn chb_register(cht, id, metadata) {
     var mtx = load64(cht + 24);
     # Built before the lock so the clock syscall in _node_state_new is not held
@@ -373,19 +405,23 @@ fn chb_register(cht, id, metadata) {
     mutex_lock(mtx);
     # Re-register on reconnect is exactly what a flapping node does; _hb_put
     # refreshes the existing node instead of abandoning it.
-    _hb_put(load64(cht + 8), id, ns);
+    var rc = _hb_put(load64(cht + 8), id, ns);
     mutex_unlock(mtx);
+    return rc;
 }
 
+# As chb_register.
 fn chb_register_with_telemetry(cht, id, metadata, gpu_vec) {
     # Same re-registration leak chb_register closes: replacing an existing
     # entry abandoned the previous NodeState. 2.6.9 fixed only chb_register.
     var mtx = load64(cht + 24);
     var ns = _node_state_new(metadata, id);
+    if (ns == 0) { return 0 - 1; }
     store64(ns + 24, gpu_vec);
     mutex_lock(mtx);
-    _hb_put(load64(cht + 8), id, ns);
+    var rc = _hb_put(load64(cht + 8), id, ns);
     mutex_unlock(mtx);
+    return rc;
 }
 
 # Stamp a heartbeat. Caller holds the tracker mutex; `now` was read before it.
@@ -456,75 +492,11 @@ fn chb_deregister(cht, id) {
     return r;
 }
 
+# hb_update_statuses, under the tracker mutex.
 fn chb_update_statuses(cht) {
     var mtx = load64(cht + 24);
     mutex_lock(mtx);
-    # Reuse the single-threaded logic by constructing a temp tracker view
-    var nodes = load64(cht + 8);
-    var cfg = load64(cht + 16);
-    var now = time_now_ns();
-    var transitions = _majra_vec_new();
-
-    # Slot-array walk — see the note on the non-concurrent sweep above.
-    var entries = map_entries(nodes);
-    var cap = map_cap(nodes);
-    var i = 0;
-    while (i < cap) {
-        var ep = entries + i * 24;
-        if (load64(ep + 16) == 1) {
-            var ns = load64(ep + 8);
-            var id = load64(ns + 40);
-            var elapsed = now - load64(ns + 8);
-            var prev = load64(ns);
-            var new_status = _classify_status(elapsed, cfg);
-
-            if (new_status == STATUS_OFFLINE) {
-                store64(ns + 32, load64(ns + 32) + 1);
-            } else {
-                store64(ns + 32, 0);
-            }
-
-            if (new_status != prev) {
-                store64(ns, new_status);
-                var pair = fl_alloc(16);
-                store64(pair, id);
-                store64(pair + 8, new_status);
-                _majra_vec_push(transitions, pair);
-            }
-        }
-        i = i + 1;
-    }
-
-    # Handle eviction
-    var eviction_cycles = load64(cfg + 16);
-    if (eviction_cycles > 0) {
-        # Two-pass, but over an fl_alloc'd array rather than two bump vecs.
-        # The collect pass is separate because map_delete during a slot walk is
-        # safe only for the entry being deleted; sizing by map_size bounds it.
-        var nlive = map_size(nodes);
-        var to_evict = 0;
-        var nev = 0;
-        if (nlive > 0) { to_evict = fl_alloc(nlive * 8); }
-        i = 0;
-        while (i < cap && to_evict != 0) {
-            var ep2 = entries + i * 24;
-            if (load64(ep2 + 16) == 1) {
-                var ns2 = load64(ep2 + 8);
-                if (load64(ns2 + 32) >= eviction_cycles && nev < nlive) {
-                    store64(to_evict + nev * 8, load64(ep2));
-                    nev = nev + 1;
-                }
-            }
-            i = i + 1;
-        }
-        i = 0;
-        while (i < nev) {
-            _hb_remove(nodes, load64(to_evict + i * 8));
-            i = i + 1;
-        }
-        if (to_evict != 0) { fl_free(to_evict); }
-    }
-
+    var transitions = _hb_sweep(load64(cht + 8), load64(cht + 16));
     mutex_unlock(mtx);
     return transitions;
 }
@@ -583,21 +555,7 @@ fn chb_is_empty(cht) {
 fn chb_list_by_status(cht, status) {
     var mtx = load64(cht + 24);
     mutex_lock(mtx);
-    var nodes = load64(cht + 8);
-    var result = _majra_vec_new();
-    # Slot-array walk — see hb_list_by_status.
-    var entries = map_entries(nodes);
-    var cap = map_cap(nodes);
-    var i = 0;
-    while (i < cap) {
-        var ep = entries + i * 24;
-        if (load64(ep + 16) == 1) {
-            if (load64(load64(ep + 8)) == status) {
-                _majra_vec_push(result, load64(load64(ep + 8) + 40));
-            }
-        }
-        i = i + 1;
-    }
+    var result = _hb_list(load64(cht + 8), status);
     mutex_unlock(mtx);
     return result;
 }
@@ -610,10 +568,11 @@ fn chb_online(cht) {
 # Fleet stats aggregation. The 56-byte block is the caller's: release it with
 # chb_fleet_stats_free (2.11.0; fl_free was the only way before).
 fn chb_fleet_stats(cht) {
+    var s = fl_alloc(56);
+    if (s == 0) { return 0; }
     var mtx = load64(cht + 24);
     mutex_lock(mtx);
     var nodes = load64(cht + 8);
-    var s = fl_alloc(56);
     # Zero-init
     var j = 0;
     while (j < 7) { store64(s + j * 8, 0); j = j + 1; }

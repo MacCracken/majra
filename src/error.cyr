@@ -94,6 +94,7 @@ fn set_err_msg(msg) {
         i = i + 1;
     }
     _err_msg_len = len;
+    return 0;
 }
 
 # Get the current error message as a Str.
@@ -104,6 +105,7 @@ fn get_err_msg() {
 # Clear the error message.
 fn clear_err_msg() {
     _err_msg_len = 0;
+    return 0;
 }
 
 # Create a majra error result with a message.

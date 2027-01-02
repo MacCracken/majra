@@ -7,8 +7,10 @@
 #   offset  8: max_steal_batch (i64) — max items to steal per rebalance
 #   offset 16: max_concurrent (i64) — per-node concurrency limit
 
+# Returns 0 when no memory is left, as fleet_new does.
 fn fleet_config_new(steal_threshold, max_steal_batch, max_concurrent) {
     var cfg = fl_alloc(24);
+    if (cfg == 0) { return 0; }
     store64(cfg, steal_threshold);
     store64(cfg + 8, max_steal_batch);
     store64(cfg + 16, max_concurrent);
@@ -22,6 +24,7 @@ fn fleet_config_new(steal_threshold, max_steal_batch, max_concurrent) {
 
 fn fleet_new(config) {
     var fq = fl_alloc(24);
+    if (fq == 0) { return 0; }
     store64(fq, map_new());
     store64(fq + 8, config);
     store64(fq + 16, mutex_new());
@@ -34,7 +37,8 @@ fn fleet_new(config) {
 # map_set a fresh ManagedQueue over the existing entry, silently discarding
 # every job already queued or running on that node and leaking the old queue —
 # and a re-register on reconnect is exactly what a flapping node does.
-# Returns 1 if a node was created, 0 if it already existed.
+# Returns 1 if a node was created, 0 if it already existed, or -1 when no memory
+# is left for it.
 #
 # ⚠ node_id is COPIED. The hashmap stores the key pointer by reference, so a
 # caller that parsed the id out of a reused frame buffer (or freed it) left the
@@ -49,8 +53,17 @@ fn fleet_register_node(fq, node_id) {
         return 0;
     }
     var cfg = load64(fq + 8);
-    var mq = mq_new(_fleet_id_own(node_id), load64(cfg + 16));
-    map_set(load64(fq), _fleet_id_own(node_id), mq);
+    var own = _fleet_id_own(node_id);
+    var name = _fleet_id_own(node_id);
+    var mq = 0;
+    if (own != 0 && name != 0) { mq = mq_new(name, load64(cfg + 16)); }
+    if (mq == 0) {
+        fl_free(name);
+        fl_free(own);
+        mutex_unlock(mtx);
+        return 0 - 1;
+    }
+    map_set(load64(fq), own, mq);
     mutex_unlock(mtx);
     return 1;
 }
@@ -58,6 +71,7 @@ fn fleet_register_node(fq, node_id) {
 fn _fleet_id_own(id) {
     var n = strlen(id);
     var p = fl_alloc(n + 1);
+    if (p == 0) { return 0; }
     memcpy(p, id, n);
     store8(p + n, 0);
     return p;
@@ -79,8 +93,9 @@ fn _fleet_stored_id(nodes, node_id) {
 }
 
 # Move the next QUEUED job from `src` to `dst` WITHOUT reallocating it.
-# Returns 0 if src had nothing queued, 1 if a job moved, 2 if dst is 0 and the
-# job was taken as an orphan. Caller must hold the fleet mutex.
+# Returns 0 if src had nothing queued (or no memory is left, and the job stays),
+# 1 if a job moved, 2 if dst is 0 and the job was taken as an orphan. Caller must
+# hold the fleet mutex.
 #
 # ⚠ Moving used to be mq_take_queued + mq_enqueue + queue_item_free, which
 # freed the QueueItem fleet_submit had handed to the caller. Their handle then
@@ -110,6 +125,10 @@ fn _fleet_move_job(src, dst) {
             # Untracked item: give it a fresh tracking entry rather than drop
             # it, as the old re-enqueue did.
             m = fl_alloc(72);
+            if (m == 0) {
+                cpq_enqueue(load64(src), it);
+                return 0;
+            }
             store64(m, load64(it));
             store64(m + 8, load64(it + 8));
             store64(m + 16, load64(it + 16));
@@ -137,13 +156,26 @@ fn _fleet_move_job(src, dst) {
     var dmtx = load64(dst + 16);
     var djobs = load64(dst + 8);
     mutex_lock(dmtx);
-    # ⚠ Keys are only unique per queue: _next_job_key's global is serialised
-    # by each queue's own mutex, not across queues. Re-key on a clash so the
-    # map_set cannot overwrite a job already tracked on dst.
-    var key = load64(item + 32);
-    while (map_get(djobs, key) != 0) { key = _next_job_key(); }
+    # Re-key on a clash so the map_set cannot overwrite a job already tracked on
+    # dst. Since 2.8.1 one atomic counter makes every key in the process, so only a
+    # key that did not come from it can clash.
+    var old = load64(item + 32);
+    var key = old;
+    while (key != 0 && map_get(djobs, key) != 0) {
+        if (key != old) { fl_free(key); }
+        key = _next_job_key();
+    }
+    if (key == 0) {
+        mutex_unlock(dmtx);
+        mutex_lock(smtx);
+        map_set(sjobs, old, mi);
+        mutex_unlock(smtx);
+        cpq_enqueue(load64(src), item);
+        return 0;
+    }
     store64(item + 32, key);
     map_set(djobs, key, mi);
+    if (key != old) { fl_free(old); }
     mutex_unlock(dmtx);
 
     cpq_enqueue(load64(dst), item);
@@ -188,7 +220,8 @@ fn fleet_deregister_node(fq, node_id) {
         elif (moved == 2) { orphaned = orphaned + 1; }
     }
     mutex_unlock(mtx);
-    return orphaned;
+    # None is left in `mq` but for want of memory to move it.
+    return orphaned + mq_queued_count(mq);
 }
 
 # Get the ManagedQueue for a node.
@@ -332,9 +365,11 @@ fn fleet_node_count(fq) {
 #   offset 16: total_running
 #   offset 24: total_completed
 #
-# A fresh block per call; release it with fleet_stats_free (2.11.0).
+# A fresh block per call; release it with fleet_stats_free (2.11.0). 0 when no
+# memory is left.
 fn fleet_stats(fq) {
     var s = fl_alloc(32);
+    if (s == 0) { return 0; }
     var mtx = load64(fq + 16);
     mutex_lock(mtx);
     var nodes = load64(fq);

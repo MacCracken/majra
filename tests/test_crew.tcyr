@@ -1,0 +1,408 @@
+# tests/test_crew.tcyr — dist/majra-crew.cyr on every target it promises
+#
+# Like the relay bundle's suite it includes the BUNDLE, not src/: what a consumer
+# gets is what is tested. tests/relay-targets.sh builds it for each target and
+# compares the outputs byte for byte, so nothing printed here may depend on the
+# target, the clock or the thread schedule.
+
+include "dist/majra-crew.cyr"
+include "lib/assert.cyr"
+
+# Add 1 to word `task` of those at `with`.
+fn _add_one(with, task) {
+    store64(with + 8 * task, load64(with + 8 * task) + 1);
+    return 0;
+}
+
+# How many of the `n` words at `w` are not `want`.
+fn _others(w, n, want) {
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        if (load64(w + 8 * i) != want) { bad = bad + 1; }
+        i = i + 1;
+    }
+    return bad;
+}
+
+# --- Every task, once ----------------------------------------------------------
+
+var _sizes: i64[8] = {1, 2, 3, 4, 5, 8, 13, 64};
+
+# 200 jobs with 0 to 995 tasks each, awake and asleep, by crews of 1 to 64.
+fn test_every_task_is_done_once() {
+    var w = fl_calloc(8 * 1000);
+    var s = 0;
+    var right = 0;
+    while (s < 8) {
+        var many = _sizes[s];
+        var c = majra_crew_new(many);
+        var got = majra_crew_many(c);
+        #ifdef CYRIUS_TARGET_AGNOS
+        # The machine has 48 places for all processes and threads together.
+        if (many == 64 && got > 13) { got = many; }
+        #endif
+        if (got == many) { right = right + 1; }
+        var asleep = 0;
+        while (asleep < 2) {
+            if (asleep == 0) { majra_crew_up(c); }
+            var job = 0;
+            while (job < 200) {
+                majra_crew_do(c, &_add_one, w, job * 5);
+                job = job + 1;
+            }
+            majra_crew_down(c);
+            asleep = asleep + 1;
+        }
+        majra_crew_drop(c);
+        s = s + 1;
+    }
+    assert_eq(right, 8, "a crew has as many threads as were asked for");
+    # Word k is a task of every job with more than k tasks: 199 - k / 5 of them,
+    # twice for each of the eight crews.
+    var wrong = 0;
+    var k = 0;
+    while (k < 995) {
+        if (load64(w + 8 * k) != 16 * (199 - k / 5)) { wrong = wrong + 1; }
+        k = k + 1;
+    }
+    assert_eq(wrong, 0, "every task of 3,200 jobs is done once");
+    fl_free(w);
+    println("  every_task_is_done_once: ok");
+}
+
+# A share counts in 16 bits. A job with more tasks goes in several rounds.
+fn test_a_job_of_any_size() {
+    var n = 200000;
+    var w = fl_calloc(8 * (n + 1));
+    var c = majra_crew_new(4);
+    majra_crew_up(c);
+    majra_crew_do(c, &_add_one, w, 65535);
+    assert_eq(_others(w, 65535, 1), 0, "65,535 tasks, each once");
+    assert_eq(load64(w + 8 * 65535), 0, "and not one more");
+    majra_crew_do(c, &_add_one, w, 65536);
+    assert_eq(_others(w, 65535, 2), 0, "65,536 tasks, each once");
+    assert_eq(load64(w + 8 * 65535), 1, "the last one too");
+    memset(w, 0, 8 * (n + 1));
+    majra_crew_do(c, &_add_one, w, n);
+    assert_eq(_others(w, n, 1), 0, "200,000 tasks, each once");
+    assert_eq(load64(w + 8 * n), 0, "and not one more");
+    majra_crew_do(c, &_add_one, w, 0);
+    majra_crew_do(c, &_add_one, w, 0 - 5);
+    assert_eq(load64(w), 1, "no task, and fewer than none, do nothing");
+    majra_crew_do(c, &_add_one, w, 1);
+    assert_eq(load64(w), 2, "one task is done");
+    assert_eq(load64(w + 8), 1, "and its neighbour is left alone");
+    majra_crew_drop(c);
+    fl_free(w);
+    println("  a_job_of_any_size: ok");
+}
+
+# --- Several threads, really ---------------------------------------------------
+
+var _meet_here = 0;
+var _meet_late = 0;
+
+# Wait until the job's other task has begun as well.
+fn _meet(with, task) {
+    atomic_fetch_add(&_meet_here, 1);
+    var end = clock_now_ns() + 60000000000;
+    while (atomic_load_acquire(&_meet_here) < 2) {
+        if (clock_now_ns() > end) {
+            atomic_fetch_add(&_meet_late, 1);
+            return 0;
+        }
+        sleep_ms(1);
+    }
+    return 0;
+}
+
+fn test_two_tasks_at_the_same_time() {
+    var c = majra_crew_new(2);
+    majra_crew_up(c);
+    majra_crew_do(c, &_meet, 0, 2);
+    majra_crew_drop(c);
+    assert_eq(_meet_here, 2, "both tasks of a job ran");
+    assert_eq(_meet_late, 0, "at the same time, each on a thread of its own");
+    println("  two_tasks_at_the_same_time: ok");
+}
+
+var _last_begun = 0;
+
+# Task 2 waits until task 3 has begun, which lies in the same share.
+fn _wait_for_the_next(with, task) {
+    if (task == 3) { atomic_store_release(&_last_begun, 1); }
+    if (task != 2) { return 0; }
+    var end = clock_now_ns() + 60000000000;
+    while (atomic_load_acquire(&_last_begun) == 0) {
+        if (clock_now_ns() > end) {
+            atomic_fetch_add(&_meet_late, 1);
+            return 0;
+        }
+        sleep_ms(1);
+    }
+    return 0;
+}
+
+# Of four tasks for two threads the second has 2 and 3 as its share.
+fn test_nobody_waits_for_a_thread_that_is_held_up() {
+    _meet_late = 0;
+    var c = majra_crew_new(2);
+    majra_crew_up(c);
+    var i = 0;
+    while (i < 20) {
+        _last_begun = 0;
+        majra_crew_do(c, &_wait_for_the_next, 0, 4);
+        i = i + 1;
+    }
+    majra_crew_drop(c);
+    assert_eq(_meet_late, 0, "who is done takes from the share of a thread that is held up");
+    println("  nobody_waits_for_a_thread_that_is_held_up: ok");
+}
+
+# --- One job after the other ---------------------------------------------------
+
+# Two rows of 64 words. Each job makes one from the other, which the job before
+# wrote: on a processor that may reorder them a missing barrier shows here.
+var _pp_from = 0;
+var _pp_to = 0;
+var _pp_turn = 0;
+
+fn _pp_step(with, k) {
+    var v = load64(_pp_from + 8 * ((k * 7 + 1) % 64));
+    store64(_pp_to + 8 * k, (v * 31 + k + _pp_turn) & 0xFFFFFFFF);
+    return 0;
+}
+
+# 2,000 such jobs by a crew of `many`. The last row, folded into one number.
+fn _pp_run(many) {
+    var a = fl_calloc(512);
+    var b = fl_calloc(512);
+    var c = majra_crew_new(many);
+    majra_crew_up(c);
+    _pp_from = a;
+    _pp_to = b;
+    _pp_turn = 0;
+    while (_pp_turn < 2000) {
+        majra_crew_do(c, &_pp_step, 0, 64);
+        var was = _pp_from;
+        _pp_from = _pp_to;
+        _pp_to = was;
+        _pp_turn = _pp_turn + 1;
+    }
+    majra_crew_drop(c);
+    var h = 0;
+    var k = 0;
+    while (k < 64) {
+        h = (h * 1000003 + load64(_pp_from + 8 * k)) & 0xFFFFFFFFFFFF;
+        k = k + 1;
+    }
+    fl_free(a);
+    fl_free(b);
+    return h;
+}
+
+fn test_a_job_sees_what_the_last_one_wrote() {
+    var alone = _pp_run(1);
+    assert(alone != 0, "2,000 jobs, each on what the one before made");
+    assert_eq(_pp_run(2), alone, "the same with two threads");
+    assert_eq(_pp_run(3), alone, "with three");
+    assert_eq(_pp_run(8), alone, "and with eight");
+    println("  a_job_sees_what_the_last_one_wrote: ok");
+}
+
+# --- A crew that is at work already --------------------------------------------
+
+var _in_crew = 0;
+
+# 100 tasks of its own, on words of its own, by the same crew.
+fn _job_within(with, task) {
+    majra_crew_do(_in_crew, &_add_one, with + 800 * task, 100);
+    return 0;
+}
+
+fn test_a_job_within_a_task() {
+    var w = fl_calloc(800 * 16);
+    _in_crew = majra_crew_new(4);
+    majra_crew_up(_in_crew);
+    var i = 0;
+    while (i < 50) {
+        majra_crew_do(_in_crew, &_job_within, w, 16);
+        i = i + 1;
+    }
+    majra_crew_drop(_in_crew);
+    assert_eq(_others(w, 1600, 50), 0, "a task may hand a job to its own crew");
+    fl_free(w);
+    println("  a_job_within_a_task: ok");
+}
+
+# 300 jobs of 100 tasks for the words at `w`.
+fn _second_user(w) {
+    var i = 0;
+    while (i < 300) {
+        majra_crew_do(_in_crew, &_add_one, w, 100);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn test_two_threads_with_one_crew() {
+    var w = fl_calloc(800 * 2);
+    _in_crew = majra_crew_new(4);
+    majra_crew_up(_in_crew);
+    var t = thread_create(&_second_user, w + 800);
+    _second_user(w);
+    assert_eq(thread_join(t), 0, "a second thread uses the crew at the same time");
+    majra_crew_drop(_in_crew);
+    assert_eq(_others(w, 200, 300), 0, "and each of their tasks is done once");
+    fl_free(w);
+    println("  two_threads_with_one_crew: ok");
+}
+
+# --- Awake, asleep, away -------------------------------------------------------
+
+fn test_up_and_down() {
+    var w = fl_calloc(800);
+    var c = majra_crew_new(3);
+    majra_crew_do(c, &_add_one, w, 100);
+    assert_eq(_others(w, 100, 1), 0, "a crew that was never woken lets the caller do it");
+    majra_crew_up(c);
+    majra_crew_up(c);
+    majra_crew_do(c, &_add_one, w, 100);
+    majra_crew_down(c);
+    majra_crew_down(c);
+    sleep_ms(5);
+    majra_crew_do(c, &_add_one, w, 100);
+    var i = 0;
+    while (i < 200) {
+        majra_crew_up(c);
+        majra_crew_do(c, &_add_one, w, 100);
+        majra_crew_down(c);
+        i = i + 1;
+    }
+    assert_eq(_others(w, 100, 203), 0, "woken twice, and 200 times for one job each, it does each job");
+    majra_crew_up(c);
+    assert_eq(majra_crew_drop(c), 0, "a crew that is awake can be dropped");
+    fl_free(w);
+    println("  up_and_down: ok");
+}
+
+# 0 is a crew: the caller alone.
+fn test_the_caller_alone() {
+    assert_eq(majra_crew_new(1), 0, "a crew of one is the caller");
+    assert_eq(majra_crew_new(0), 0, "so is one of none");
+    assert_eq(majra_crew_new(0 - 3), 0, "of fewer than none");
+    assert_eq(majra_crew_new(MAJRA_CREW_MAX + 1), 0, "and of more than there may be");
+    assert_eq(majra_crew_many(0), 1, "without a crew there is the caller");
+    var w = fl_calloc(800);
+    assert_eq(majra_crew_up(0), 0, "it wakes");
+    assert_eq(majra_crew_do(0, &_add_one, w, 100), 0, "works");
+    assert_eq(majra_crew_down(0), 0, "sleeps");
+    assert_eq(majra_crew_drop(0), 0, "and goes");
+    assert_eq(_others(w, 100, 1), 0, "having done each task once");
+    fl_free(w);
+    println("  the_caller_alone: ok");
+}
+
+# --- Memory --------------------------------------------------------------------
+
+# A crew of 4 that works a little. 1 when it did each task once.
+fn _short_life() {
+    var w = fl_calloc(800);
+    var c = majra_crew_new(4);
+    majra_crew_up(c);
+    majra_crew_do(c, &_add_one, w, 100);
+    majra_crew_drop(c);
+    var ok = _others(w, 100, 1) == 0;
+    fl_free(w);
+    return ok;
+}
+
+fn test_a_crew_is_given_back() {
+    fl_poison_enable();
+    _short_life();
+    var blocks = fl_live_count();
+    var bump = alloc_used();
+    var right = 0;
+    var i = 0;
+    while (i < 200) {
+        if (_short_life()) { right = right + 1; }
+        i = i + 1;
+    }
+    assert_eq(right, 200, "200 crews, one after the other, each do their work");
+    assert_eq(fl_live_count() - blocks, 0, "and leave no block of the freelist behind");
+    assert_eq(alloc_used() - bump, 0, "nor a byte of the bump heap");
+    assert_eq(fl_poison_violations(), 0, "none is freed twice");
+    fl_poison_disable();
+    println("  a_crew_is_given_back: ok");
+}
+
+# Memory can be refused at any block: what comes back is a smaller crew, or 0, and
+# either works.
+fn test_a_crew_without_memory() {
+    fl_poison_enable();
+    var w = fl_calloc(800);
+    var blocks = fl_live_count();
+    var bad = 0;
+    var none = 0;
+    var fewer = 0;
+    var n = 0;
+    var many = 0;
+    while (many < 4 && n < 100) {
+        fl_fail_after(n);
+        var c = majra_crew_new(4);
+        fl_fail_after(0 - 1);
+        many = majra_crew_many(c);
+        if (c == 0) { none = none + 1; }
+        elif (many < 4) { fewer = fewer + 1; }
+        memset(w, 0, 800);
+        majra_crew_up(c);
+        majra_crew_do(c, &_add_one, w, 100);
+        majra_crew_drop(c);
+        if (_others(w, 100, 1) != 0) { bad = bad + 1; }
+        if (fl_live_count() != blocks) { bad = bad + 1; }
+        n = n + 1;
+    }
+    assert_eq(many, 4, "with memory enough the crew is whole");
+    assert(none > 0, "with none there is no crew");
+    assert(fewer > 0, "with little there is a smaller one");
+    assert_eq(bad, 0, "each does its work and leaves nothing behind");
+    # No thread starts with a stack that there is no room for. On Windows the size
+    # is not the program's to set, and the row says nothing.
+    var c2 = 0;
+    #ifndef CYRIUS_TARGET_WIN
+    var usual = THREAD_STACK_SIZE;
+    THREAD_STACK_SIZE = 1 << 50;
+    c2 = majra_crew_new(4);
+    THREAD_STACK_SIZE = usual;
+    #endif
+    assert_eq(c2, 0, "where no thread can be started there is no crew");
+    assert_eq(fl_live_count() - blocks, 0, "and nothing is left of it");
+    fl_free(w);
+    fl_poison_disable();
+    println("  a_crew_without_memory: ok");
+}
+
+# Runs every test above, in order; a failure makes the exit code 1.
+fn main() {
+    alloc_init();
+    println("=== majra crew bundle ===");
+
+    test_every_task_is_done_once();
+    test_a_job_of_any_size();
+    test_two_tasks_at_the_same_time();
+    test_nobody_waits_for_a_thread_that_is_held_up();
+    test_a_job_sees_what_the_last_one_wrote();
+    test_a_job_within_a_task();
+    test_two_threads_with_one_crew();
+    test_up_and_down();
+    test_the_caller_alone();
+    test_a_crew_is_given_back();
+    test_a_crew_without_memory();
+
+    return assert_summary();
+}
+
+var r = main();
+if (r > 0) { r = 1; }
+sys_exit_group(r);

@@ -144,6 +144,7 @@ enum PubSubLagPolicy {
 # answered the other's calls. Reported from daimon 2.1.1.
 fn _majra_sub_new(chan, filter_fn) {
     var s = fl_alloc(40);
+    if (s == 0) { return 0; }
     store64(s, chan);
     store64(s + 8, filter_fn);
     store64(s + 16, 1);
@@ -159,12 +160,19 @@ fn _majra_sub_new(chan, filter_fn) {
 #   offset 16: mutex (i64)
 #   offset 24: total_published (i64) — counter ptr
 
+# Returns 0 when no memory is left.
 fn pubsub_new() {
     var ps = fl_alloc(32);
+    var total = counter_new();
+    if (ps == 0 || total == 0) {
+        fl_free(ps);
+        counter_free(total);
+        return 0;
+    }
     store64(ps, map_new());
     store64(ps + 8, map_new());
     store64(ps + 16, mutex_new());
-    store64(ps + 24, counter_new());
+    store64(ps + 24, total);
     return ps;
 }
 
@@ -177,32 +185,41 @@ fn pubsub_new() {
 # class ratelimit fixed at 2.6.4. Entries in these maps are never deleted, so
 # this is a one-time copy per distinct topic. A null key stays null (it was
 # never usable as a cstr key; this keeps its prior behaviour rather than
-# faulting in strlen).
+# faulting in strlen). 0 for any other key means that no memory is left.
 fn _pubsub_key_own(key) {
     if (key == 0) { return 0; }
     var n = strlen(key);
     var p = fl_alloc(n + 1);
+    if (p == 0) { return 0; }
     memcpy(p, key, n);
     store8(p + n, 0);
     return p;
 }
 
 # Register a new subscription on the exact (map_off 0) or pattern (map_off 8)
-# map, with its lag policy already set. Returns the channel.
-# Caller must hold the hub mutex.
+# map, with its lag policy already set. Returns the channel, or 0 when no
+# memory is left: nothing is registered then. Caller must hold the hub mutex.
 #
 # The subscriber is complete before vec_push publishes it, and publishers
 # snapshot the vec under the same mutex, so no publish can see it under a
 # default policy it was never meant to have.
 fn _pubsub_subscribe_locked(ps, map_off, key, filter_fn, policy) {
     var ch = chan_new(64);
+    if (ch == 0) { return 0; }
     var sub = _majra_sub_new(ch, filter_fn);
+    if (sub == 0) { chan_free(ch); return 0; }
     store64(sub + 24, policy);
     var m = load64(ps + map_off);
     var subs = map_get(m, key);
     if (subs == 0) {
+        var own = _pubsub_key_own(key);
+        if (own == 0 && key != 0) {
+            fl_free(sub);
+            chan_free(ch);
+            return 0;
+        }
         subs = vec_new();
-        map_set(m, _pubsub_key_own(key), subs);
+        map_set(m, own, subs);
     } elif (vec_len(subs) >= vec_cap(subs)) {
         # About to grow: reclaim tombstones first if they dominate. Checked
         # only at a growth point so the O(n) scan amortises to O(1) per
@@ -214,7 +231,8 @@ fn _pubsub_subscribe_locked(ps, map_off, key, filter_fn, policy) {
     return ch;
 }
 
-# Subscribe to an exact topic. Returns a channel to recv from.
+# Subscribe to an exact topic. Returns a channel to recv from, or 0 when no
+# memory is left (as the other three do).
 fn pubsub_subscribe(ps, topic) {
     # The hub mutex is taken BEFORE chan_new/_sub_new, not after. `fl_alloc`
     # (lib/freelist.cyr) popped its size-class free list with a plain
@@ -563,7 +581,8 @@ fn pubsub_subscriber_count(ps, topic) {
 # --- Lag policy control ---
 
 # Subscribe with an explicit lag policy. Returns the channel, or 0 if `policy`
-# is not a PubSubLagPolicy (the same values pubsub_set_policy refuses).
+# is not a PubSubLagPolicy (the same values pubsub_set_policy refuses) or no
+# memory is left.
 #
 # ⚠ An invalid policy used to subscribe anyway under BLOCK — the one behaviour a
 # caller asking for a non-blocking subscription was trying to avoid. The
@@ -655,14 +674,16 @@ fn direct_channel_recv(ch) {
 #   offset 0: channels (i64) — hashmap: topic_str -> channel ptr
 #   offset 8: mutex (i64)
 
+# Returns 0 when no memory is left.
 fn hashed_channel_new() {
     var hc = fl_alloc(16);
+    if (hc == 0) { return 0; }
     store64(hc, map_new());
     store64(hc + 8, mutex_new());
     return hc;
 }
 
-# Get or create channel for a topic.
+# Get or create channel for a topic. 0 when no memory is left.
 fn _hc_get_or_create(hc, topic) {
     var chans = load64(hc);
     var ch = map_get(chans, topic);
@@ -670,11 +691,19 @@ fn _hc_get_or_create(hc, topic) {
         ch = chan_new(64);
         # Own the key — a borrowed topic buffer that is later reused would
         # strand this channel. See _pubsub_key_own.
-        map_set(chans, _pubsub_key_own(topic), ch);
+        var own = _pubsub_key_own(topic);
+        if (ch == 0 || own == 0) {
+            fl_free(own);
+            chan_free(ch);
+            return 0;
+        }
+        map_set(chans, own, ch);
     }
     return ch;
 }
 
+# Returns 0, or -1 when the topic's channel is closed or there is no memory for
+# a new one.
 fn hashed_channel_send(hc, topic, payload) {
     # Resolve the shard under the lock, send outside it — same bounded-channel
     # reasoning as pubsub_publish: chan_send blocks when the channel is full,
@@ -684,6 +713,7 @@ fn hashed_channel_send(hc, topic, payload) {
     mutex_lock(mtx);
     var ch = _hc_get_or_create(hc, topic);
     mutex_unlock(mtx);
+    if (ch == 0) { return 0 - 1; }
     return chan_send(ch, payload);
 }
 
